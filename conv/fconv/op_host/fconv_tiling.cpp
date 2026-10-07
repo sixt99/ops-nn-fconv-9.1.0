@@ -18,8 +18,8 @@
 #include <cstdio>
 #include <cstring>
 #include "util/math_util.h"
-#include "tiling_base/tiling_util.h"
-#include "tiling_base/tiling_templates_registry.h"
+#include "op_host/tiling_util.h"
+#include "op_host/tiling_templates_registry.h"
 #include "fconv/op_kernel/fconv_tiling_data.h"
 #include "fconv/op_kernel/fconv_tiling_key.h"
 #include "tiling/platform/platform_ascendc.h"
