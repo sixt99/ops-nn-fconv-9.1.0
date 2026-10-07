@@ -11,6 +11,11 @@ first. The generated `aclnnFconv` host library, kernel and operator metadata mus
 be visible in that same environment. Build this wheel inside the exact Python,
 PyTorch and TorchNPU environment used for inference.
 
+The bridge is currently targeted at and verified structurally against CANN
+9.1.0, PyTorch 2.10.0, TorchNPU 2.10.0.post4, and Ascend 910B. TorchNPU must
+ship the C++-extension op-plugin headers, including
+`op_plugin/include/npu_cpp_extension.h`.
+
 ```bash
 source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
 cd conv/fconv/pytorch
@@ -20,8 +25,8 @@ python3 -m unittest tests.test_fconv
 ```
 
 `setup.py` intentionally lists the two adapter sources explicitly. Do not copy
-`op_plugin/utils/op_api_common.cpp` into `csrc`; an old untracked copy is not
-part of this extension and can be deleted safely before building.
+op-plugin sources into `csrc`. The bridge uses TorchNPU's exported
+`EXEC_NPU_CMD_EXT` helper from the installed headers and libraries.
 
 After installation, verify the installed wheel from outside this source tree.
 This catches missing runtime link dependencies that can be hidden by build-tree
@@ -77,16 +82,17 @@ the actual post-cast input, weight and output shapes. Because the record is
 emitted before launching the operator, the last record identifies a call that
 fails before it can appear as a completed profiler entry.
 
-The C++ extension resolves `aclnnFconv` from the installed custom OPP package
-and dispatches it through TorchNPU's current stream and task queue. The adapter
-is self-contained: it does not compile or link private op-plugin sources and it
-does not access TorchNPU's private `NPUStorageImpl` ABI.
+The C++ extension calls `aclnnFconv` through TorchNPU's
+`EXEC_NPU_CMD_EXT` C++-extension helper. TorchNPU handles custom OPP symbol
+discovery, tensor-to-ACL conversion, workspace allocation, executor lifetime,
+and dispatch on its current stream and task queue. The wheel does not compile
+or copy op-plugin implementation sources.
 
 Before building or running, source both CANN and the installed Fconv OPP
-environment. In a CANN 8.5.1 versioned installation this normally starts with:
+environment. In the targeted CANN 9.1.0 installation this normally starts with:
 
 ```bash
-source /usr/local/Ascend/cann-8.5.1/set_env.sh
+source /usr/local/Ascend/cann-9.1.0/set_env.sh
 ```
 
 The Fconv OPP installer must additionally make `libcust_opapi.so` discoverable
