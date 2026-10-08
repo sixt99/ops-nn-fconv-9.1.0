@@ -19,6 +19,7 @@
 #include "kernel_operator.h"
 #include "fconv_input_pack.h"
 #include "fconv_weight_transpose.h"
+#include <type_traits>
 
 using namespace AscendC;
 
@@ -31,16 +32,17 @@ constexpr static auto FCONV_POINTWISE_MM_CFG =
     GetMDLConfig(true, false, 0, false, false, false, true);
 
 // Load one flattened Hout x Wout tile into L0B. Each iteration moves one
-// 8 x 16 FP32 B fractal. Wout and tile boundaries are 16-element aligned,
+// C0 x 16 B fractal. Wout and tile boundaries are 16-element aligned,
 // so a fractal never crosses an input-row boundary even when the tile does.
+template <typename T>
 __aicore__ inline void LoadFusedHoutWoutTile(
-    const AscendC::LocalTensor<float>& dst, const AscendC::LocalTensor<float>& src,
+    const AscendC::LocalTensor<T>& dst, const AscendC::LocalTensor<T>& src,
     const AscendC::LoadData2DParams& baseParams, uint32_t kPart, uint32_t bKBlocks,
     uint32_t b1ChannelStride, uint32_t win, uint32_t wout, uint32_t dominantDiagonal,
     uint32_t hin, uint32_t kh, uint32_t diagHBase, uint32_t kw,
     uint32_t tileBegin, uint16_t tileN)
 {
-    constexpr uint32_t BLOCK_COLS = 32 / sizeof(float); // 8
+    constexpr uint32_t BLOCK_COLS = 32 / sizeof(T);
     constexpr uint32_t BLOCK_ELEMENTS = 16 * BLOCK_COLS;
     const uint32_t nFractalCount = static_cast<uint32_t>(tileN) >> 4;
     if (nFractalCount == 0) {
@@ -70,6 +72,9 @@ __aicore__ inline void LoadFusedHoutWoutTile(
 template <uint32_t schMode>
 __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
 {
+    using InputT = DTYPE_X1;
+    using WeightT = DTYPE_FILTER;
+    using OutputT = DTYPE_Y;
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     REGISTER_TILING_DEFAULT(FconvTilingData);
     GET_TILING_DATA(tilingData, tiling);
@@ -86,12 +91,12 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             return;
         }
 
-        AscendC::GlobalTensor<float> weightsGm;
-        AscendC::GlobalTensor<float> inputGm;
-        AscendC::GlobalTensor<float> outputGm;
-        weightsGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(filter), mmTiling->M * mmTiling->Ka);
-        inputGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(x), mmTiling->Kb * mmTiling->N);
-        outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(y), mmTiling->M * mmTiling->N);
+        AscendC::GlobalTensor<WeightT> weightsGm;
+        AscendC::GlobalTensor<InputT> inputGm;
+        AscendC::GlobalTensor<OutputT> outputGm;
+        weightsGm.SetGlobalBuffer(reinterpret_cast<__gm__ WeightT*>(filter), mmTiling->M * mmTiling->Ka);
+        inputGm.SetGlobalBuffer(reinterpret_cast<__gm__ InputT*>(x), mmTiling->Kb * mmTiling->N);
+        outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(y), mmTiling->M * mmTiling->N);
 
         const uint32_t mBlockCount =
             (mmTiling->M + mmTiling->singleCoreM - 1) / mmTiling->singleCoreM;
@@ -108,9 +113,9 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
 
         AscendC::TPipe pipe;
         matmul::Matmul<
-            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>,
-            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>,
-            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>,
+            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, WeightT>,
+            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, InputT>,
+            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, OutputT>,
             matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>,
             FCONV_POINTWISE_MM_CFG> mm;
         REGIST_MATMUL_OBJ(&pipe, GetSysWorkSpacePtr(), mm, mmTiling);
@@ -120,10 +125,14 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
         }
         mm.SetTensorA(weightsGm[mOffset * mmTiling->Ka], false);
         mm.SetTensorB(inputGm[nOffset], false);
-        AscendC::SetHF32Mode(true);
+        if constexpr (sizeof(InputT) == sizeof(float)) {
+            AscendC::SetHF32Mode(true);
+        }
         mm.IterateAll(outputGm[mOffset * mmTiling->N + nOffset]);
         mm.End();
-        AscendC::SetHF32Mode(false);
+        if constexpr (sizeof(InputT) == sizeof(float)) {
+            AscendC::SetHF32Mode(false);
+        }
     } else if constexpr (schMode == FCONV_TPL_SCH_MODE_DIRECT) {
         const uint64_t l1Bytes = tilingData.l1Bytes;
         const uint64_t l0cBytes = tilingData.l0cBytes;
@@ -144,21 +153,21 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
         const int64_t gemmN = N * Dout * Hout * Wout;
         const int64_t gemmK = Cin * Kd * Kh * Kw;
 
-        __gm__ float * weights = reinterpret_cast<__gm__ float*>(filter);
+        __gm__ WeightT * weights = reinterpret_cast<__gm__ WeightT*>(filter);
 
-        AscendC::GlobalTensor<float> inputGm;
-        AscendC::GlobalTensor<float> weightsGm;
-        AscendC::GlobalTensor<float> outputGm;
-        inputGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(x), N * Cin * Din * Hin * Win);
+        AscendC::GlobalTensor<InputT> inputGm;
+        AscendC::GlobalTensor<WeightT> weightsGm;
+        AscendC::GlobalTensor<OutputT> outputGm;
+        inputGm.SetGlobalBuffer(reinterpret_cast<__gm__ InputT*>(x), N * Cin * Din * Hin * Win);
         weightsGm.SetGlobalBuffer(weights, gemmM * gemmK);
-        outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(y), gemmM * gemmN);
+        outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(y), gemmM * gemmN);
 
         // Ensure the output tensor is zero
         if ASCEND_IS_AIV {
             constexpr uint32_t ZERO_TILE_ELEMS = 8192;
             AscendC::LocalMemAllocator<AscendC::Hardware::UB> ubAllocator;
-            AscendC::LocalTensor<float> zeroUb = ubAllocator.Alloc<float>(ZERO_TILE_ELEMS);
-            AscendC::Duplicate(zeroUb, 0.0f, ZERO_TILE_ELEMS);
+            AscendC::LocalTensor<OutputT> zeroUb = ubAllocator.Alloc<OutputT>(ZERO_TILE_ELEMS);
+            AscendC::Duplicate(zeroUb, static_cast<OutputT>(0), ZERO_TILE_ELEMS);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
 
@@ -174,7 +183,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                 const uint32_t copyElems = static_cast<uint32_t>(remain > ZERO_TILE_ELEMS ? ZERO_TILE_ELEMS : remain);
                 AscendC::DataCopyExtParams zeroCopyParams;
                 zeroCopyParams.blockCount = 1;
-                zeroCopyParams.blockLen = copyElems * sizeof(float);
+                zeroCopyParams.blockLen = copyElems * sizeof(OutputT);
                 zeroCopyParams.srcStride = 0;
                 zeroCopyParams.dstStride = 0;
                 zeroCopyParams.rsv = 0;
@@ -189,21 +198,24 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
 
         // [Cout * Cin, taps] -> [taps, Cout * Cin]. A single tap is already in order.
         const uint64_t weightTaps = static_cast<uint64_t>(Kd) * Kh * Kw;
+        constexpr uint64_t GM_BLOCK_ELEMENTS = 32 / sizeof(WeightT);
         const uint64_t weightsWorkspaceElements =
-            (weightTaps * static_cast<uint64_t>(Cout) * Cin + 7u) / 8u * 8u;
-        __gm__ float* weightsTransposed = weightTaps == 1 ? weights : reinterpret_cast<__gm__ float*>(workspace);
-        AscendC::GlobalTensor<float> weightsTransposedGm;
+            (weightTaps * static_cast<uint64_t>(Cout) * Cin + GM_BLOCK_ELEMENTS - 1u) /
+            GM_BLOCK_ELEMENTS * GM_BLOCK_ELEMENTS;
+        __gm__ WeightT* weightsTransposed =
+            weightTaps == 1 ? weights : reinterpret_cast<__gm__ WeightT*>(workspace);
+        AscendC::GlobalTensor<WeightT> weightsTransposedGm;
         weightsTransposedGm.SetGlobalBuffer(weightsTransposed, weightTaps * Cout * Cin);
 
         // The packed input follows the 32-byte-aligned transposed-weight region.
-        // Layout: [N, Cin / 8, Din, Hin, Win, 8].
-        __gm__ float* inputPacked = reinterpret_cast<__gm__ float*>(workspace) + weightsWorkspaceElements;
-        AscendC::GlobalTensor<float> inputPackedGm;
+        // Layout: [N, Cin / C0, Din, Hin, Win, C0].
+        __gm__ InputT* inputPacked = reinterpret_cast<__gm__ InputT*>(workspace) + weightsWorkspaceElements;
+        AscendC::GlobalTensor<InputT> inputPackedGm;
         inputPackedGm.SetGlobalBuffer(inputPacked, N * Cin * Din * Hin * Win);
         if ASCEND_IS_AIV {
             uint64_t inputPackTasks;
             {
-                FconvInputPack inputPack;
+                FconvInputPack<InputT> inputPack;
                 inputPackTasks = inputPack.Run(
                     pipe, inputGm, inputPackedGm,
                     static_cast<uint64_t>(N), static_cast<uint64_t>(Cin),
@@ -217,7 +229,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                 if (static_cast<uint64_t>(AscendC::GetBlockIdx()) < inputPackTasks) {
                     pipe.Reset();
                 }
-                FconvWeightTranspose weightTranspose;
+                FconvWeightTranspose<WeightT> weightTranspose;
                 weightTranspose.Run(pipe, weightsGm, weightsTransposedGm,
                                     static_cast<uint64_t>(Cout) * Cin, weightTaps,
                                     tilingData.weightTransposeTapTile, tilingData.weightTransposeChannelTile,
@@ -232,20 +244,21 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
         // AIV work is complete; only AIC allocates cube buffers and runs the convolution.
         if ASCEND_IS_AIC {
             constexpr uint32_t A1_SLOT_COUNT = 3;
-            constexpr uint32_t A1_SLOT_ELEMENTS = 128 * 128;
-            constexpr uint32_t CHANNEL_BLOCK = 8;
+            constexpr uint32_t CIN_TILE_SIZE = 128 * sizeof(float) / sizeof(InputT);
+            constexpr uint32_t A1_SLOT_ELEMENTS = 128 * CIN_TILE_SIZE;
+            constexpr uint32_t CHANNEL_BLOCK = 32 / sizeof(InputT);
             constexpr uint32_t BLOCK_ROWS = 16;
-            constexpr uint32_t BLOCK_COLS = 32 / sizeof(float); // 8
+            constexpr uint32_t BLOCK_COLS = 32 / sizeof(InputT);
             constexpr uint32_t BLOCK_ELEMENTS = BLOCK_ROWS * BLOCK_COLS;
             constexpr int64_t A1_RESERVED_BYTES =
-                A1_SLOT_COUNT * A1_SLOT_ELEMENTS * sizeof(float);
+                A1_SLOT_COUNT * A1_SLOT_ELEMENTS * sizeof(WeightT);
             const int64_t B1_RESERVED_BYTES = static_cast<int64_t>(l1Bytes) - A1_RESERVED_BYTES;
 
             const int64_t coutSize = Cout < 128 ? Cout : 128;
-            const int64_t cinSize = Cin < 128 ? Cin : 128;
-            // Pad each C0=8 channel slab to a 512-byte boundary so one
+            const int64_t cinSize = Cin < CIN_TILE_SIZE ? Cin : CIN_TILE_SIZE;
+            // Pad each C0 channel slab to a 512-byte boundary so one
             // LoadData can stride vertically through L0B's K-fractal rows.
-            const int64_t b1WidthCapacity = B1_RESERVED_BYTES / (cinSize * sizeof(float));
+            const int64_t b1WidthCapacity = B1_RESERVED_BYTES / (cinSize * sizeof(InputT));
             const int64_t b1ChannelStride = (b1WidthCapacity >> 4) << 4;
             const int64_t numDiag = b1ChannelStride / Win;
 
@@ -265,12 +278,14 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             AscendC::TQue<AscendC::TPosition::A1, NUM_BUFFERS> a1Queue;
             AscendC::TQue<AscendC::TPosition::B1, NUM_BUFFERS> b1Queue;
             pipe.InitBuffer(a1Queue, NUM_BUFFERS, A1_RESERVED_BYTES);
-            pipe.InitBuffer(b1Queue, NUM_BUFFERS, maxBElements * sizeof(float));
+            pipe.InitBuffer(b1Queue, NUM_BUFFERS, maxBElements * sizeof(InputT));
 
-            AscendC::LocalTensor<float> a1Local = a1Queue.AllocTensor<float>();
-            AscendC::LocalTensor<float> b1Local = b1Queue.AllocTensor<float>();
-            AscendC::LocalTensor<float> a2Local = l0aAllocator.Alloc<AscendC::TPosition::A2, float>(maxAElements);
-            AscendC::LocalTensor<float> b2Local = l0bAllocator.Alloc<AscendC::TPosition::B2, float>(2 * bSlotElements);
+            AscendC::LocalTensor<WeightT> a1Local = a1Queue.AllocTensor<WeightT>();
+            AscendC::LocalTensor<InputT> b1Local = b1Queue.AllocTensor<InputT>();
+            AscendC::LocalTensor<WeightT> a2Local =
+                l0aAllocator.Alloc<AscendC::TPosition::A2, WeightT>(maxAElements);
+            AscendC::LocalTensor<InputT> b2Local =
+                l0bAllocator.Alloc<AscendC::TPosition::B2, InputT>(2 * bSlotElements);
             AscendC::LocalTensor<float> cLocal = l0cAllocator.Alloc<AscendC::TPosition::CO1, float>(2 * cHalfElements);
 
             // Reserve slot events through TPipe on AIC only; these events do not exist on AIV.
@@ -320,11 +335,13 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             int64_t prefetchedA1Task = -1;
             bool fixPending = false;
 
-            AscendC::SetHF32Mode(true);
+            if constexpr (sizeof(InputT) == sizeof(float)) {
+                AscendC::SetHF32Mode(true);
+            }
             // Every GM write in the AIC compute phase is an output accumulation.
             // Keep atomic-add enabled for the whole phase instead of changing its
             // scalar state around every asynchronous FIX transfer.
-            AscendC::SetAtomicAdd<float>();
+            AscendC::SetAtomicAdd<OutputT>();
 
             // This loop defines K dimension in L0A x L0B.
             for (int64_t cinBlock = 0; cinBlock < cinBlockCount; ++cinBlock) {
@@ -361,8 +378,8 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
 
                         /**************************************************************************** */
                         // Packed GM -> B1 once for the complete input width.  CATLASS uses the
-                        // same NC1HWC0 copy: one FP32 C0=8 width position is one 32-byte block.
-                        // B1 layout: [cinNow / 8][padded fused D*H rows][Win][8].
+                        // same NC1HWC0 copy: one C0-wide position is one 32-byte block.
+                        // B1 layout: [cinNow / C0][padded fused D*H rows][Win][C0].
                         // All previous B1 -> L0B reads must finish before B1 is overwritten.
                         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
                         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
@@ -374,10 +391,10 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                         copyB.dstStride = 0;
 
                         for (uint32_t ci = 0; ci < static_cast<uint32_t>(cinNow); ci += CHANNEL_BLOCK) {
-                            const int64_t srcOffset = ((cinBase + ci) >> 3) * packedChannelStride +
+                            const int64_t srcOffset = ((cinBase + ci) / CHANNEL_BLOCK) * packedChannelStride +
                                                       diagHBase * Win * CHANNEL_BLOCK;
                             const uint32_t dstOffset =
-                                (ci >> 3) * static_cast<uint32_t>(b1ChannelStride) * CHANNEL_BLOCK;
+                                (ci / CHANNEL_BLOCK) * static_cast<uint32_t>(b1ChannelStride) * CHANNEL_BLOCK;
                             AscendC::DataCopy(b1Local[dstOffset], inputPackedGm[srcOffset], copyB);
                         }
 
@@ -396,10 +413,10 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                             const uint16_t K = static_cast<uint16_t>(cinNow);
                             const uint32_t mBlocks = M >> 4;
                             const uint16_t halfK = K >> 1;
-                            const uint32_t bKBlocks = halfK >> 3;
+                            const uint32_t bKBlocks = halfK / CHANNEL_BLOCK;
 
                             AscendC::LoadData2DParams loadA{};
-                            loadA.repeatTimes = static_cast<uint8_t>(halfK >> 3);
+                            loadA.repeatTimes = static_cast<uint8_t>(halfK / CHANNEL_BLOCK);
                             loadA.srcStride = static_cast<uint16_t>(mBlocks);
                             AscendC::LoadData2DParams loadB{};
                             loadB.startIndex = 0;
@@ -675,7 +692,13 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                             fix.nSize = N;
                                             fix.srcStride = M;
                                             fix.dstStride = static_cast<uint32_t>(Dout * Hout * Wout);
-                                            fix.quantPre = QuantMode_t::NoQuant;
+                                            if constexpr (sizeof(OutputT) == sizeof(float)) {
+                                                fix.quantPre = QuantMode_t::NoQuant;
+                                            } else if constexpr (std::is_same<OutputT, bfloat16_t>::value) {
+                                                fix.quantPre = QuantMode_t::F322BF16;
+                                            } else {
+                                                fix.quantPre = QuantMode_t::F322F16;
+                                            }
                                             fix.ndNum = 1;
                                             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(cReady[cHalf]);
                                             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(cReady[cHalf]);
@@ -686,7 +709,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                                 AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixDone);
                                                 fixPending = false;
                                             }
-                                            AscendC::Fixpipe<float, float, AscendC::CFG_ROW_MAJOR>(
+                                            AscendC::Fixpipe<OutputT, float, AscendC::CFG_ROW_MAJOR>(
                                                 outputGm[(coutBase * Dout + depth) * Hout * Wout + tileBegin],
                                                 cLocal[cHalf * cHalfElements], fix);
                                             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(cReusable[cHalf]);
@@ -730,7 +753,9 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             pipe.ReleaseEventID<AscendC::HardEvent::FIX_M>(cReusable[0]);
             pipe.ReleaseEventID<AscendC::HardEvent::FIX_M>(cReusable[1]);
             pipe.ReleaseEventID<AscendC::HardEvent::FIX_S>(fixDone);
-            AscendC::SetHF32Mode(false);
+            if constexpr (sizeof(InputT) == sizeof(float)) {
+                AscendC::SetHF32Mode(false);
+            }
         }
     }
 }

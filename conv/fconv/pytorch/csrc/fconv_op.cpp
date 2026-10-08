@@ -26,8 +26,10 @@ void check_supported(const at::Tensor& input, const at::Tensor& weight,
 {
     TORCH_CHECK(input.device() == weight.device(),
                 "fconv: input and weight must be on the same device");
-    TORCH_CHECK(input.scalar_type() == at::kFloat && weight.scalar_type() == at::kFloat,
-                "fconv: the current kernel supports float32 only");
+    TORCH_CHECK(input.scalar_type() == weight.scalar_type() &&
+                    (input.scalar_type() == at::kFloat || input.scalar_type() == at::kHalf ||
+                     input.scalar_type() == at::kBFloat16),
+                "fconv: input and weight must share float32, float16, or bfloat16 dtype");
     TORCH_CHECK(input.size(0) == 1, "fconv: the current kernel requires batch size N=1");
 
     const bool pointwise =

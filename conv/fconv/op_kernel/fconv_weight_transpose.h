@@ -13,13 +13,14 @@
 
 #include "kernel_operator.h"
 
-// [Cout * Cin, taps] -> [taps, Cout * Cin], preserving FP32 bits.
+// [Cout * Cin, taps] -> [taps, Cout * Cin], preserving input bits.
 // AIV only. Four UB buffers sized by host tiling; no scalar GM accesses or arithmetic on weights.
+template <typename T>
 class FconvWeightTranspose {
 public:
     __aicore__ inline void Run(AscendC::TPipe& pipe,
-                              AscendC::GlobalTensor<float> src,
-                              AscendC::GlobalTensor<float> dst,
+                              AscendC::GlobalTensor<T> src,
+                              AscendC::GlobalTensor<T> dst,
                               uint64_t channels, uint64_t taps, uint32_t tapTile, uint32_t channelTile,
                               uint64_t precedingTasks)
     {
@@ -42,8 +43,8 @@ public:
         if (firstTile >= tileCount) {
             return;
         }
-        pipe.InitBuffer(inputQueue_, 2, channelTile_ * tapTile_ * sizeof(float));
-        pipe.InitBuffer(outputQueue_, 2, channelTile_ * tapTile_ * sizeof(float));
+        pipe.InitBuffer(inputQueue_, 2, channelTile_ * tapTile_ * sizeof(T));
+        pipe.InitBuffer(outputQueue_, 2, channelTile_ * tapTile_ * sizeof(T));
 
         CopyIn(GetTile(firstTile));
         for (uint64_t tileId = firstTile; tileId < tileCount; tileId += workers) {
@@ -61,6 +62,9 @@ public:
     }
 
 private:
+    static constexpr uint32_t C0 = 32 / sizeof(T);
+    static constexpr uint32_t BLOCKS_PER_TRANSPOSE = 16 / C0;
+
     struct Tile {
         uint64_t channelBase;
         uint64_t tapBase;
@@ -80,48 +84,54 @@ private:
         tile.taps = static_cast<uint32_t>(taps_ - tile.tapBase < tapTile_ ?
             taps_ - tile.tapBase : tapTile_);
         tile.channelPitch = (tile.channels + 15u) / 16u * 16u;
-        tile.tapPitch = (tile.taps + 7u) / 8u * 8u;
+        tile.tapPitch = (tile.taps + C0 - 1u) / C0 * C0;
         return tile;
     }
 
     __aicore__ inline void CopyIn(const Tile& tile)
     {
-        auto input = inputQueue_.AllocTensor<float>();
+        auto input = inputQueue_.AllocTensor<T>();
         if (tile.channels != tile.channelPitch) {
             // The transpose reads groups of 16 rows; initialize only the missing rows.
-            AscendC::Duplicate(input[tile.channels * tile.tapPitch], 0.0f,
-                              (tile.channelPitch - tile.channels) * tile.tapPitch);
+            if constexpr (sizeof(T) == sizeof(float)) {
+                AscendC::Duplicate(input[tile.channels * tile.tapPitch], 0.0f,
+                                  (tile.channelPitch - tile.channels) * tile.tapPitch);
+            } else {
+                AscendC::Duplicate(input[tile.channels * tile.tapPitch].template ReinterpretCast<half>(),
+                                  static_cast<half>(0), (tile.channelPitch - tile.channels) * tile.tapPitch);
+            }
         }
         AscendC::DataCopyExtParams copy{};
         copy.blockCount = static_cast<uint16_t>(tile.channels);
-        copy.blockLen = tile.taps * sizeof(float);
-        copy.srcStride = static_cast<uint32_t>((taps_ - tile.taps) * sizeof(float));
-        AscendC::DataCopyPadExtParams<float> pad{};
+        copy.blockLen = tile.taps * sizeof(T);
+        copy.srcStride = static_cast<uint32_t>((taps_ - tile.taps) * sizeof(T));
+        AscendC::DataCopyPadExtParams<T> pad{};
         pad.isPad = true;
         pad.rightPadding = static_cast<uint8_t>(tile.tapPitch - tile.taps);
-        pad.paddingValue = 0.0f;
+        pad.paddingValue = static_cast<T>(0);
         AscendC::DataCopyPad(input, src_[tile.channelBase * taps_ + tile.tapBase], copy, pad);
         inputQueue_.EnQue(input);
     }
 
     __aicore__ inline void Compute(const Tile& tile)
     {
-        auto input = inputQueue_.DeQue<float>();
-        auto output = outputQueue_.AllocTensor<float>();
+        auto input = inputQueue_.DeQue<T>();
+        auto output = outputQueue_.AllocTensor<T>();
         const uint32_t channelGroups = tile.channelPitch / 16;
-        const uint32_t tapGroups = tile.tapPitch / 8;
+        const uint32_t tapGroups = tile.tapPitch / C0;
         // Repeat across channels for short filters: e.g. 368x32 needs four
         // instructions instead of 23. Retain the tap-repeat path for tall
         // filters/tails, and conservatively keep the new source stride <=255.
-        const bool repeatChannels = tapGroups < channelGroups && 2 * tile.tapPitch <= 255;
+        const bool repeatChannels =
+            tapGroups < channelGroups && BLOCKS_PER_TRANSPOSE * tile.tapPitch <= 255;
         const uint32_t calls = repeatChannels ? tapGroups : channelGroups;
         AscendC::TransDataTo5HDParams transpose{};
         transpose.repeatTimes = static_cast<uint8_t>(repeatChannels ? channelGroups : tapGroups);
         // A single repeat must use zero strides on this instruction.
         transpose.srcRepStride = transpose.repeatTimes == 1 ? 0 :
-            (repeatChannels ? 2 * tile.tapPitch : 1);
+            (repeatChannels ? BLOCKS_PER_TRANSPOSE * tile.tapPitch : 1);
         transpose.dstRepStride = transpose.repeatTimes == 1 ? 0 :
-            (repeatChannels ? 2 : tile.channelPitch);
+            (repeatChannels ? BLOCKS_PER_TRANSPOSE : tile.channelPitch);
 
         // Build the address lists once per tile, then advance them arithmetically.
         uint64_t srcList[16];
@@ -129,14 +139,19 @@ private:
         const uint64_t inputBase = (uint64_t)input.GetPhyAddr();
         const uint64_t outputBase = (uint64_t)output.GetPhyAddr();
         for (uint32_t i = 0; i < 16; ++i) {
-            srcList[i] = inputBase + i * tile.tapPitch * sizeof(float);
-            // FP32 emits two 32-byte blocks per output row.
-            dstList[i] = outputBase + ((i / 2) * tile.channelPitch + (i % 2) * 8) * sizeof(float);
+            srcList[i] = inputBase + i * tile.tapPitch * sizeof(T);
+            dstList[i] = outputBase +
+                ((i / BLOCKS_PER_TRANSPOSE) * tile.channelPitch +
+                 (i % BLOCKS_PER_TRANSPOSE) * C0) * sizeof(T);
         }
-        const uint64_t srcStep = (repeatChannels ? 8 : 16 * tile.tapPitch) * sizeof(float);
-        const uint64_t dstStep = (repeatChannels ? 8 * tile.channelPitch : 16) * sizeof(float);
+        const uint64_t srcStep = (repeatChannels ? C0 : 16 * tile.tapPitch) * sizeof(T);
+        const uint64_t dstStep = (repeatChannels ? C0 * tile.channelPitch : 16) * sizeof(T);
         for (uint32_t call = 0; call < calls; ++call) {
-            AscendC::TransDataTo5HD<float>(dstList, srcList, transpose);
+            if constexpr (sizeof(T) == sizeof(float)) {
+                AscendC::TransDataTo5HD<float>(dstList, srcList, transpose);
+            } else {
+                AscendC::TransDataTo5HD<half>(dstList, srcList, transpose);
+            }
             if (call + 1 < calls) {
                 for (uint32_t i = 0; i < 16; ++i) {
                     srcList[i] += srcStep;
@@ -150,20 +165,21 @@ private:
 
     __aicore__ inline void CopyOut(const Tile& tile)
     {
-        auto output = outputQueue_.DeQue<float>();
+        auto output = outputQueue_.DeQue<T>();
         AscendC::DataCopyExtParams copy{};
         copy.blockCount = static_cast<uint16_t>(tile.taps);
-        copy.blockLen = tile.channels * sizeof(float);
-        copy.srcStride = (tile.channelPitch - (tile.channels + 7u) / 8u * 8u) / 8u;
-        copy.dstStride = static_cast<uint32_t>((channels_ - tile.channels) * sizeof(float));
+        copy.blockLen = tile.channels * sizeof(T);
+        copy.srcStride =
+            (tile.channelPitch - (tile.channels + C0 - 1u) / C0 * C0) / C0;
+        copy.dstStride = static_cast<uint32_t>((channels_ - tile.channels) * sizeof(T));
         AscendC::DataCopyPad(dst_[tile.tapBase * channels_ + tile.channelBase], output, copy);
         outputQueue_.FreeTensor(output);
     }
 
     AscendC::TQue<AscendC::TPosition::VECIN, 2> inputQueue_;
     AscendC::TQue<AscendC::TPosition::VECOUT, 2> outputQueue_;
-    AscendC::GlobalTensor<float> src_;
-    AscendC::GlobalTensor<float> dst_;
+    AscendC::GlobalTensor<T> src_;
+    AscendC::GlobalTensor<T> dst_;
     uint64_t channels_ = 0;
     uint64_t taps_ = 0;
     uint64_t tapTiles_ = 0;

@@ -83,9 +83,15 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
     const auto *xShape = context->GetInputShape(0);
     const auto *filterShape = context->GetInputShape(1);
     const auto *yShape = context->GetOutputShape(0);
+    const auto *xDesc = context->GetInputDesc(0);
+    const auto *filterDesc = context->GetInputDesc(1);
+    const auto *yDesc = context->GetOutputDesc(0);
     OP_CHECK_NULL_WITH_CONTEXT(context, xShape);
     OP_CHECK_NULL_WITH_CONTEXT(context, filterShape);
     OP_CHECK_NULL_WITH_CONTEXT(context, yShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, xDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, filterDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, yDesc);
     OP_CHECK_IF(xShape->GetStorageShape().GetDimNum() != FCONV_DIM_NUM ||
                     filterShape->GetStorageShape().GetDimNum() != FCONV_DIM_NUM ||
                     yShape->GetStorageShape().GetDimNum() != FCONV_DIM_NUM,
@@ -93,6 +99,16 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                 return ge::GRAPH_FAILED);
 
     FconvTilingData tilingData {};
+    const ge::DataType dataType = xDesc->GetDataType();
+    OP_CHECK_IF((dataType != ge::DT_FLOAT && dataType != ge::DT_FLOAT16 && dataType != ge::DT_BF16) ||
+                    filterDesc->GetDataType() != dataType || yDesc->GetDataType() != dataType,
+                OP_LOGE(context->GetNodeName(),
+                        "Fconv requires x, filter, and y to share FP32, FP16, or BF16 dtype."),
+                return ge::GRAPH_FAILED);
+    const uint64_t elementBytes = dataType == ge::DT_FLOAT ? sizeof(float) : sizeof(uint16_t);
+    const uint64_t c0 = 32u / elementBytes;
+    const auto matmulDataType = dataType == ge::DT_FLOAT ? matmul_tiling::DataType::DT_FLOAT :
+        (dataType == ge::DT_FLOAT16 ? matmul_tiling::DataType::DT_FLOAT16 : matmul_tiling::DataType::DT_BF16);
     tilingData.totalLength = GetShapeElementCount(yShape);
     const int64_t filterElementCount = GetShapeElementCount(filterShape);
     OP_CHECK_IF(tilingData.totalLength <= 0 || filterElementCount <= 0,
@@ -161,12 +177,12 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
 
 
 
-    // User workspace: transposed weights followed by the C0=8 packed input.
-    const size_t weightsBytes = static_cast<size_t>(m) * static_cast<size_t>(k) * sizeof(float);
+    // User workspace: transposed weights followed by the dtype-specific C0 packed input.
+    const size_t weightsBytes = static_cast<size_t>(m) * static_cast<size_t>(k) * elementBytes;
     const size_t weightsAlignedBytes = (weightsBytes + 31u) / 32u * 32u;
     const size_t packedInputBytes = static_cast<size_t>(tilingData.N) *
         static_cast<size_t>(tilingData.Cin) * static_cast<size_t>(tilingData.Din) *
-        static_cast<size_t>(tilingData.Hin) * static_cast<size_t>(tilingData.Win) * sizeof(float);
+        static_cast<size_t>(tilingData.Hin) * static_cast<size_t>(tilingData.Win) * elementBytes;
     const size_t packedInputAlignedBytes = (packedInputBytes + 31u) / 32u * 32u;
     const size_t usrSize = isPointwise ? 0 : weightsAlignedBytes + packedInputAlignedBytes;
     // System workspace.
@@ -191,41 +207,41 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                             "Wout a multiple of 16 and at least 16, and Win at most 65535."),
                     return ge::GRAPH_FAILED);
         const uint64_t tileM = std::min<int64_t>(128, tilingData.Cout);
-        const uint64_t tileK = std::min<int64_t>(128, tilingData.Cin);
+        const uint64_t tileK = std::min<int64_t>(128u * sizeof(float) / elementBytes, tilingData.Cin);
         constexpr uint64_t tileN = 128;
-        OP_CHECK_IF(tileM * tileK * sizeof(float) > tilingData.l0aBytes ||
-                        tileK * tileN * sizeof(float) > tilingData.l0bBytes ||
+        OP_CHECK_IF(tileM * tileK * elementBytes > tilingData.l0aBytes ||
+                        tileK * tileN * elementBytes > tilingData.l0bBytes ||
                         tilingData.l0cBytes % 2048 != 0 ||
                         tileM * tileN * sizeof(float) > tilingData.l0cBytes / 2 ||
-                        tilingData.l1Bytes < 3u * 128u * 128u * sizeof(float) +
-                            tileK * ((static_cast<uint64_t>(tilingData.Win) + 15u) / 16u * 16u) * sizeof(float),
+                        tilingData.l1Bytes < 3u * 128u * (128u * sizeof(float) / elementBytes) * elementBytes +
+                            tileK * ((static_cast<uint64_t>(tilingData.Win) + 15u) / 16u * 16u) * elementBytes,
                     OP_LOGE(context->GetNodeName(), "Fconv mode 3 tiles do not fit the reported L1/L0 capacities."),
                     return ge::GRAPH_FAILED);
     }
     if (!isPointwise) {
-        // Four UB buffers are used by the FP32 16-row TransDataTo5HD packer.
-        // One instruction supports at most 255 groups of eight spatial elements.
+        // Four UB buffers are used by the 16-row TransDataTo5HD packer.
+        // One instruction supports at most 255 groups of C0 spatial elements.
         const uint64_t inputSpatial = static_cast<uint64_t>(tilingData.Din) * tilingData.Hin * tilingData.Win;
-        OP_CHECK_IF(inputSpatial == 0 || inputSpatial > 0xFFFFFFFFull / sizeof(float),
+        OP_CHECK_IF(inputSpatial == 0 || inputSpatial > 0xFFFFFFFFull / elementBytes,
                     OP_LOGE(context->GetNodeName(), "Fconv input plane is too large for the packed-input DMA stride."),
                     return ge::GRAPH_FAILED);
         const uint64_t packSpatialFromUb = tilingData.ubBytes /
-            (4u * 16u * sizeof(float)) / 8u * 8u;
+            (4u * 16u * elementBytes) / c0 * c0;
         tilingData.inputPackSpatialTile = static_cast<uint32_t>(
-            std::min<uint64_t>(std::min<uint64_t>(packSpatialFromUb, 255u * 8u),
-                               (inputSpatial + 7u) / 8u * 8u));
+            std::min<uint64_t>(std::min<uint64_t>(packSpatialFromUb, 255u * c0),
+                               (inputSpatial + c0 - 1u) / c0 * c0));
         OP_CHECK_IF(tilingData.inputPackSpatialTile == 0,
                     OP_LOGE(context->GetNodeName(), "UB capacity is unavailable or too small for input packing."),
                     return ge::GRAPH_FAILED);
         // After the input packer's TPipe reset, the weight transpose can reuse the
         // full UB: two input buffers + two output buffers per AIV. Start with 128
-        // channel rows; tap pitch is a multiple of eight FP32 values.
-        constexpr uint64_t transposeBytesPerTap = 4u * 128u * sizeof(float);
+        // channel rows; tap pitch is one 32-byte C0 block.
+        const uint64_t transposeBytesPerTap = 4u * 128u * elementBytes;
         const uint64_t weightTaps = static_cast<uint64_t>(tilingData.Kd) * tilingData.Kh * tilingData.Kw;
-        const uint64_t alignedTaps = (weightTaps + 7u) / 8u * 8u;
-        const uint64_t tapsFromUb = tilingData.ubBytes / transposeBytesPerTap / 8u * 8u;
+        const uint64_t alignedTaps = (weightTaps + c0 - 1u) / c0 * c0;
+        const uint64_t tapsFromUb = tilingData.ubBytes / transposeBytesPerTap / c0 * c0;
         tilingData.weightTransposeTapTile = static_cast<uint32_t>(
-            std::min<uint64_t>(std::min<uint64_t>(tapsFromUb, alignedTaps), 255u * 8u));
+            std::min<uint64_t>(std::min<uint64_t>(tapsFromUb, alignedTaps), 255u * c0));
         OP_CHECK_IF(weightTaps > 1 && tilingData.weightTransposeTapTile == 0,
                     OP_LOGE(context->GetNodeName(), "UB capacity is unavailable or too small for weight transpose."),
                     return ge::GRAPH_FAILED);
@@ -234,7 +250,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
         if (tilingData.weightTransposeTapTile > 0) {
             const uint64_t channelPairs = static_cast<uint64_t>(tilingData.Cout) * tilingData.Cin;
             const uint64_t channelsFromUb = tilingData.ubBytes /
-                (4u * sizeof(float) * tilingData.weightTransposeTapTile) / 16u * 16u;
+                (4u * elementBytes * tilingData.weightTransposeTapTile) / 16u * 16u;
             tilingData.weightTransposeChannelTile = static_cast<uint32_t>(
                 std::min<uint64_t>(std::min<uint64_t>(channelsFromUb, 4080u),
                                    (channelPairs + 15u) / 16u * 16u));
@@ -276,11 +292,11 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
         matmul_tiling::MultiCoreMatmulTiling mmTilingApi(ascendcPlatform);
         mmTilingApi.SetDim(FCONV_BLOCK_DIM);
         mmTilingApi.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                            matmul_tiling::DataType::DT_FLOAT);
+                            matmulDataType);
         mmTilingApi.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                            matmul_tiling::DataType::DT_FLOAT);
+                            matmulDataType);
         mmTilingApi.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                            matmul_tiling::DataType::DT_FLOAT);
+                            matmulDataType);
         mmTilingApi.SetOrgShape(m, n, k);
         mmTilingApi.SetShape(m, n, k);
         mmTilingApi.EnableBias(false);
@@ -341,11 +357,11 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
         // The direct path currently uses only the shape fields from this tiling.
         matmul_tiling::MatmulApiTiling mmTilingApi(ascendcPlatform);
         mmTilingApi.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                             matmul_tiling::DataType::DT_FLOAT);
+                             matmulDataType);
         mmTilingApi.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                             matmul_tiling::DataType::DT_FLOAT);
+                             matmulDataType);
         mmTilingApi.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                             matmul_tiling::DataType::DT_FLOAT);
+                             matmulDataType);
         mmTilingApi.SetOrgShape(m, n, k);
         mmTilingApi.SetShape(m, n / FCONV_BLOCK_DIM, k);
         OP_CHECK_IF(mmTilingApi.GetTiling(tilingData.mmTiling) == -1,

@@ -24,6 +24,8 @@
 #include <cmath>
 #include <vector>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 #include "mstx/ms_tools_ext.h"
 
 #define CHECK_RET(cond, return_expr) \
@@ -47,6 +49,53 @@
 
 // aclnn cubeMathType=3 (USE_HF32): force FP32 convolution inputs through HF32.
 constexpr int8_t kCubeMathTypeUseHf32 = 3;
+constexpr int8_t kCubeMathTypeKeepDtype = 0;
+
+uint16_t FloatToBf16(float value)
+{
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>(bits >> 16);
+}
+
+float Bf16ToFloat(uint16_t value)
+{
+    uint32_t bits = static_cast<uint32_t>(value) << 16;
+    float result;
+    std::memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
+uint16_t FloatToFp16(float value)
+{
+    return aclFloatToFloat16(value);
+}
+
+float Fp16ToFloat(uint16_t value)
+{
+    return aclFloat16ToFloat(value);
+}
+
+template <typename T>
+T EncodeValue(float value, aclDataType dataType)
+{
+    if constexpr (std::is_same_v<T, float>) {
+        return value;
+    } else {
+        return dataType == ACL_BF16 ? FloatToBf16(value) : FloatToFp16(value);
+    }
+}
+
+template <typename T>
+float DecodeValue(T value, aclDataType dataType)
+{
+    if constexpr (std::is_same_v<T, float>) {
+        return value;
+    } else {
+        return dataType == ACL_BF16 ? Bf16ToFloat(value) : Fp16ToFloat(value);
+    }
+}
 
 int64_t GetShapeSize(const std::vector<int64_t>& shape)
 {
@@ -100,7 +149,7 @@ void Finalize(int32_t deviceId, aclrtStream& stream)
 int executeBaselineConvolution(
     aclTensor* input, aclTensor* weight, aclTensor* golden, aclIntArray* strides, aclIntArray* pads,
     aclIntArray* dilations, aclIntArray* outPads, const std::vector<int64_t>& shapeResult,
-    aclrtStream& stream)
+    aclrtStream& stream, aclDataType dataType)
 {
     uint64_t workspaceSize = 0;
     aclOpExecutor* executor = nullptr;
@@ -112,7 +161,7 @@ int executeBaselineConvolution(
         outPads,
         1, // groups
         golden,
-        kCubeMathTypeUseHf32,
+        dataType == ACL_FLOAT ? kCubeMathTypeUseHf32 : kCubeMathTypeKeepDtype,
         &workspaceSize, &executor);
     CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnConvolutionGetWorkspaceSize failed. ERROR: %d\n", ret);
                    return ret);
@@ -136,9 +185,10 @@ int executeBaselineConvolution(
     return ACL_SUCCESS;
 }
 
+template <typename T>
 int aclnnFconvTest(
     std::vector<int64_t> shapeInput, std::vector<int64_t> shapeWeight, std::vector<int64_t> shapeResult,
-    aclrtStream& stream)
+    aclrtStream& stream, aclDataType dataType)
 {
     aclError ret = ACL_SUCCESS;
     // [SIXTE]
@@ -168,16 +218,16 @@ int aclnnFconvTest(
     // ----- Random fill -----
     std::mt19937 gen(42);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    std::vector<float> inputData(GetShapeSize(shapeInput));
+    std::vector<T> inputData(GetShapeSize(shapeInput));
     for (auto& v : inputData) {
-        v = dist(gen);
+        v = EncodeValue<T>(dist(gen), dataType);
     }
-    std::vector<float> weightData(GetShapeSize(shapeWeight));
+    std::vector<T> weightData(GetShapeSize(shapeWeight));
     for (auto& v : weightData) {
-        v = dist(gen);
+        v = EncodeValue<T>(dist(gen), dataType);
     }
-    std::vector<float> outputData(GetShapeSize(shapeResult), 0.0f);
-    std::vector<float> goldenData(GetShapeSize(shapeResult), 0.0f);
+    std::vector<T> outputData(GetShapeSize(shapeResult), EncodeValue<T>(0.0f, dataType));
+    std::vector<T> goldenData(GetShapeSize(shapeResult), EncodeValue<T>(0.0f, dataType));
 
     // ----- Successive fill -----
     // std::vector<float> inputData(GetShapeSize(shapeInput));
@@ -188,22 +238,22 @@ int aclnnFconvTest(
     // std::vector<float> goldenData(GetShapeSize(shapeResult), 0.0f);
 
     // 创建input aclTensor
-    ret = CreateAclTensor(inputData, shapeInput, &deviceDataA, aclDataType::ACL_FLOAT, &input);
+    ret = CreateAclTensor(inputData, shapeInput, &deviceDataA, dataType, &input);
     std::unique_ptr<aclTensor, aclnnStatus (*)(const aclTensor*)> inputTensorPtr(input, aclDestroyTensor);
     std::unique_ptr<void, aclError (*)(void*)> deviceDataAPtr(deviceDataA, aclrtFree);
     CHECK_RET(ret == ACL_SUCCESS, return ret);
     // 创建weight aclTensor
-    ret = CreateAclTensor(weightData, shapeWeight, &deviceDataB, aclDataType::ACL_FLOAT, &weight);
+    ret = CreateAclTensor(weightData, shapeWeight, &deviceDataB, dataType, &weight);
     std::unique_ptr<aclTensor, aclnnStatus (*)(const aclTensor*)> weightTensorPtr(weight, aclDestroyTensor);
     std::unique_ptr<void, aclError (*)(void*)> deviceDataBPtr(deviceDataB, aclrtFree);
     CHECK_RET(ret == ACL_SUCCESS, return ret);
     // 创建out aclTensor
-    ret = CreateAclTensor(outputData, shapeResult, &deviceDataResult, aclDataType::ACL_FLOAT, &result);
+    ret = CreateAclTensor(outputData, shapeResult, &deviceDataResult, dataType, &result);
     std::unique_ptr<aclTensor, aclnnStatus (*)(const aclTensor*)> outputTensorPtr(result, aclDestroyTensor);
     std::unique_ptr<void, aclError (*)(void*)> deviceDataResultPtr(deviceDataResult, aclrtFree);
     CHECK_RET(ret == ACL_SUCCESS, return ret);
     // 创建golden aclTensor
-    ret = CreateAclTensor(goldenData, shapeResult, &deviceDataGolden, aclDataType::ACL_FLOAT, &golden);
+    ret = CreateAclTensor(goldenData, shapeResult, &deviceDataGolden, dataType, &golden);
     std::unique_ptr<aclTensor, aclnnStatus (*)(const aclTensor*)> goldenTensorPtr(golden, aclDestroyTensor);
     std::unique_ptr<void, aclError (*)(void*)> deviceDataGoldenPtr(deviceDataGolden, aclrtFree);
     CHECK_RET(ret == ACL_SUCCESS, return ret);
@@ -280,9 +330,9 @@ int aclnnFconvTest(
         CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
         // 5. 获取输出的值，将device侧内存上的结果拷贝至host侧，需要根据具体API的接口定义修改
         auto size = GetShapeSize(shapeResult);
-        std::vector<float> resultData(size, 0);
+        std::vector<T> resultData(size, EncodeValue<T>(0.0f, dataType));
         ret = aclrtMemcpy(
-            resultData.data(), resultData.size() * sizeof(resultData[0]), deviceDataResult, size * sizeof(float),
+            resultData.data(), resultData.size() * sizeof(T), deviceDataResult, size * sizeof(T),
             ACL_MEMCPY_DEVICE_TO_HOST);
         CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("copy result from device to host failed. ERROR: %d\n", ret);
                        return ret);
@@ -300,26 +350,26 @@ int aclnnFconvTest(
 
             // ---- Correctness check against standard Convolution ----
             ret = executeBaselineConvolution(
-                input, weight, golden, strides, pads, dilations, outPads, shapeResult, stream);
+                input, weight, golden, strides, pads, dilations, outPads, shapeResult, stream, dataType);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("executeBaselineConvolution failed. ERROR: %d\n", ret);
                            return ret);
 
             // Compare result vs golden on host
-            std::vector<float> goldenHost(size, 0.0f);
+            std::vector<T> goldenHost(size, EncodeValue<T>(0.0f, dataType));
             ret = aclrtMemcpy(
-                goldenHost.data(), size * sizeof(float), deviceDataGolden, size * sizeof(float),
+                goldenHost.data(), size * sizeof(T), deviceDataGolden, size * sizeof(T),
                 ACL_MEMCPY_DEVICE_TO_HOST);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("copy golden from device to host failed. ERROR: %d\n", ret);
                            return ret);
 
-            const float atol = 1e-3f;
-            const float rtol = 1e-3f;
+            const float atol = dataType == ACL_FLOAT ? 1e-3f : (dataType == ACL_FLOAT16 ? 5e-2f : 2e-1f);
+            const float rtol = dataType == ACL_FLOAT ? 1e-3f : (dataType == ACL_FLOAT16 ? 2e-2f : 5e-2f);
             int64_t match = 0;
             int64_t mismatch = 0;
             int64_t zeros_mismatch = 0;
             for (int64_t i = 0; i < size; ++i) {
-                float a = resultData[i];
-                float b = goldenHost[i];
+                float a = DecodeValue(resultData[i], dataType);
+                float b = DecodeValue(goldenHost[i], dataType);
                 float diff = std::fabs(a - b);
                 if (diff > atol + rtol * std::fabs(b)) {
                     if (mismatch < 50) { // print only a few
@@ -377,19 +427,40 @@ int main(int argc, char** argv)
     std::vector<int64_t> shapeResult = {1,512,8,8,64};
 
 
-    // <inputShape> <weightShape> <resultShape>
+    std::string dtypeName = "fp32";
+
+    // <inputShape> <weightShape> <resultShape> [fp32|fp16|bf16]
     if (argc >= 4) {
         shapeInput = ParseShape(argv[1]);
         shapeWeight = ParseShape(argv[2]);
         shapeResult = ParseShape(argv[3]);
-    } else if (argc > 1 && argc != 4) {
-        std::cerr << "Usage: " << argv[0] << " <N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout>\n"
+        if (argc >= 5) {
+            dtypeName = argv[4];
+        }
+    } else if (argc == 2) {
+        dtypeName = argv[1];
+    } else if (argc > 1) {
+        std::cerr << "Usage: " << argv[0]
+                  << " <N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout> [fp32|fp16|bf16]\n"
                   << "Using defaults instead.\n";
+    }
+
+    aclDataType dataType;
+    if (dtypeName == "fp32") {
+        dataType = ACL_FLOAT;
+    } else if (dtypeName == "fp16") {
+        dataType = ACL_FLOAT16;
+    } else if (dtypeName == "bf16") {
+        dataType = ACL_BF16;
+    } else {
+        std::cerr << "Unsupported dtype '" << dtypeName << "'; expected fp32, fp16, or bf16.\n";
+        return 1;
     }
 
     PrintShape("shapeInput ", shapeInput);
     PrintShape("shapeWeight", shapeWeight);
     PrintShape("shapeResult", shapeResult);
+    std::cout << "dtype = " << dtypeName << "\n";
 
     if (shapeInput.size() != 5 || shapeWeight.size() != 5 || shapeResult.size() != 5) {
         std::cerr << "Fconv requires five dimensions for input, weights, and output.\n"
@@ -404,7 +475,11 @@ int main(int argc, char** argv)
     auto ret = Init(deviceId, &stream);
     CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("Init acl failed. ERROR: %d\n", ret); return ret);
 
-    ret = aclnnFconvTest(shapeInput, shapeWeight, shapeResult, stream);
+    if (dataType == ACL_FLOAT) {
+        ret = aclnnFconvTest<float>(shapeInput, shapeWeight, shapeResult, stream, dataType);
+    } else {
+        ret = aclnnFconvTest<uint16_t>(shapeInput, shapeWeight, shapeResult, stream, dataType);
+    }
     // The test's local smart pointers must free device resources before reset.
     Finalize(deviceId, stream);
     CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnFconvTest failed. ERROR: %d\n", ret); return ret);

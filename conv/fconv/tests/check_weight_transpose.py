@@ -19,6 +19,7 @@ stub = r"""
 #include <deque>
 #include <memory>
 #include <vector>
+using half=uint16_t;
 #define __aicore__
 constexpr int PIPE_ALL = 0;
 namespace AscendC {
@@ -183,7 +184,7 @@ int main() {
                 for (uint64_t core=0;core<blocks*subblocks;++core) {
                     AscendC::workerId=core;
                     AscendC::TPipe pipe;
-                    FconvWeightTranspose transpose;
+                    FconvWeightTranspose<float> transpose;
                     transpose.Run(pipe,{src.data(),src.size()},{dst.data(),dst.size()},
                                   channels,taps,tapTile,channelTile,precedingTasks);
                     assert(!AscendC::pending);

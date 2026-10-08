@@ -18,6 +18,7 @@ stub = r"""
 #include <deque>
 #include <memory>
 #include <vector>
+using half=uint16_t;
 #define __aicore__
 namespace AscendC {
 inline uint64_t workerId=0, blocks=1, subblocks=1, transposeCalls=0;
@@ -125,7 +126,7 @@ int main(){
         AscendC::ubCapacity=4*16*tile*sizeof(float);
         uint64_t reportedTasks=0;
         for(uint64_t worker=0;worker<workers;++worker){
-            AscendC::workerId=worker;AscendC::TPipe pipe;FconvInputPack pack;
+            AscendC::workerId=worker;AscendC::TPipe pipe;FconvInputPack<float> pack;
             uint64_t tasks=pack.Run(pipe,{src.data(),src.size()},{dst.data(),dst.size()},1,channels,spatial,tile);
             if(worker==0)reportedTasks=tasks;else assert(tasks==reportedTasks);
             assert(!AscendC::pending);
@@ -146,7 +147,7 @@ int main(){
         for(size_t i=0;i<src.size();++i)src[i]=static_cast<float>(i);
         AscendC::writeCounts.assign(total,0);AscendC::outputBase=dst.data();AscendC::transposeCalls=0;
         AscendC::blocks=40;AscendC::subblocks=1;AscendC::ubCapacity=4*16*tile*sizeof(float);
-        for(uint64_t worker=0;worker<40;++worker){AscendC::workerId=worker;AscendC::TPipe pipe;FconvInputPack pack;
+        for(uint64_t worker=0;worker<40;++worker){AscendC::workerId=worker;AscendC::TPipe pipe;FconvInputPack<float> pack;
             pack.Run(pipe,{src.data(),src.size()},{dst.data(),dst.size()},1,channels,spatial,tile);}
         for(uint64_t c=0;c<channels;++c)for(uint64_t s=0;s<spatial;++s){size_t di=(c/8)*spatial*8+s*8+c%8;
             assert(AscendC::writeCounts[di]==1 && src[c*spatial+s]==dst[di]);}

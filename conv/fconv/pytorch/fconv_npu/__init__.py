@@ -130,14 +130,12 @@ def unsupported_reason(
         return "not_npu"
     if input.device != weight.device:
         return "device_mismatch"
-    if input.dtype != torch.float32 or weight.dtype != torch.float32:
-        castable = (
-            allow_dtype_cast
-            and input.dtype == weight.dtype
-            and input.dtype in {torch.float16, torch.bfloat16}
-        )
-        if not castable:
-            return "dtype_not_float32"
+    if input.dtype != weight.dtype or input.dtype not in {
+        torch.float32,
+        torch.float16,
+        torch.bfloat16,
+    }:
+        return "dtype_not_supported"
     if input.ndim != 5 or weight.ndim != 5:
         return "rank_not_5"
     if input.shape[0] != 1:
@@ -215,12 +213,6 @@ def fconv3d(
             padding = 0
         return F.conv3d(input, weight, bias, stride, padding, dilation, groups)
 
-    result_dtype = input.dtype
-    if input.dtype != torch.float32:
-        input, weight = input.float(), weight.float()
-        with _stats_lock:
-            _dtype_cast_calls += 1
-
     contiguous_input = input.contiguous()
     contiguous_weight = weight.contiguous()
     with _stats_lock:
@@ -246,7 +238,7 @@ def fconv3d(
                     "output_shape": list(output_shape),
                     "input_dtype": str(contiguous_input.dtype),
                     "weight_dtype": str(contiguous_weight.dtype),
-                    "result_dtype": str(result_dtype),
+                    "result_dtype": str(input.dtype),
                     "device": str(contiguous_input.device),
                     "bias": bias is not None,
                 },
@@ -258,9 +250,7 @@ def fconv3d(
     if bias is not None:
         # The result is fresh and unaliased. Updating it in place avoids
         # allocating a second full-size activation during VAE decoding.
-        result.add_(bias.float().reshape(1, -1, 1, 1, 1))
-    if result.dtype != result_dtype:
-        result = result.to(result_dtype)
+        result.add_(bias.to(result.dtype).reshape(1, -1, 1, 1, 1))
     with _stats_lock:
         _fconv_calls += 1
     return result
