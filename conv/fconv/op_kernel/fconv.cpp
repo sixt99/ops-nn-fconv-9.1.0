@@ -330,9 +330,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             // D and H are contiguous in packed GM, so tile them as one row dimension.
             const int64_t fusedRows = Din * Hin;
             const int64_t diagonalGroupCount = (fusedRows + numDiag - 1) / numDiag;
-            const int64_t totalB1Tasks = cinBlockCount * diagonalGroupCount;
             const int64_t packedChannelStride = Din * Hin * Win * CHANNEL_BLOCK;
-            int64_t prefetchedA1Task = -1;
             bool fixPending = false;
 
             if constexpr (sizeof(InputT) == sizeof(float)) {
@@ -349,10 +347,14 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                 const int64_t cinNow = (cinBase + cinSize <= Cin) ? cinSize : (Cin - cinBase);
 
                 for (int64_t diagonalGroup = 0; diagonalGroup < diagonalGroupCount; ++diagonalGroup) {
-                    // A task owns one complete B1 slab. Dispatch before the GM -> B1
-                    // transfer so cores never load slabs that they will not consume.
-                    const int64_t taskId = cinBlock * diagonalGroupCount + diagonalGroup;
-                    if (taskId % coreCount != coreIdx) {
+                    // Flatten (B1 slab, Cout block) so output channels also
+                    // contribute independent work. A participating core loads
+                    // the slab once and reuses it for all Cout blocks it owns.
+                    const int64_t b1TaskId = cinBlock * diagonalGroupCount + diagonalGroup;
+                    const int64_t flatTaskBase = b1TaskId * coutBlockCount;
+                    const int64_t firstCoutBlock =
+                        (coreIdx + coreCount - flatTaskBase % coreCount) % coreCount;
+                    if (firstCoutBlock >= coutBlockCount) {
                         continue;
                     }
 
@@ -360,22 +362,6 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                     const int64_t diagHNow = diagHBase + numDiag <= fusedRows ? numDiag : fusedRows - diagHBase;
 
                     if (diagHNow > 0) {
-                        bool a1TilePrefetched = taskId == prefetchedA1Task;
-                        if (a1TilePrefetched) {
-                            prefetchedA1Task = -1;
-                        }
-
-                        const int64_t nextB1Task = taskId + coreCount;
-                        int64_t nextB1CinBase = 0;
-                        int64_t nextB1CinNow = 0;
-                        int64_t nextB1DiagHBase = 0;
-                        if (nextB1Task < totalB1Tasks) {
-                            nextB1CinBase = nextB1Task / diagonalGroupCount * cinSize;
-                            nextB1CinNow = nextB1CinBase + cinSize <= Cin ? cinSize : Cin - nextB1CinBase;
-                            nextB1DiagHBase = nextB1Task % diagonalGroupCount * numDiag;
-                        }
-                        const bool prefetchNextA1 = nextB1Task < totalB1Tasks && nextB1CinNow == cinNow;
-
                         /**************************************************************************** */
                         // Packed GM -> B1 once for the complete input width.  CATLASS uses the
                         // same NC1HWC0 copy: one C0-wide position is one 32-byte block.
@@ -406,7 +392,8 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                         const int64_t diagonalEnd = diagHBase + diagHNow;
 
                         // This loop defines M dimension in L0A x L0B.
-                        for (int64_t coutBlock = 0; coutBlock < coutBlockCount; ++coutBlock) {
+                        for (int64_t coutBlock = firstCoutBlock; coutBlock < coutBlockCount;
+                             coutBlock += coreCount) {
                             const int64_t coutBase = coutBlock * coutSize;
                             const int64_t coutNow = (coutBase + coutSize <= Cout) ? coutSize : (Cout - coutBase);
                             const uint16_t M = static_cast<uint16_t>(coutNow);
@@ -471,8 +458,8 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                                     0;
                                             nextKh =
                                                 nextInputRowBegin - Hout + 1 > 0 ? nextInputRowBegin - Hout + 1 : 0;
-                                        } else if (coutBlock + 1 < coutBlockCount) {
-                                            ++nextCoutBlock;
+                                        } else if (coutBlock + coreCount < coutBlockCount) {
+                                            nextCoutBlock += coreCount;
                                             nextDominantDiagonal = diagHBase / Hin;
                                             nextKd = nextDominantDiagonal < Kd ? nextDominantDiagonal : Kd - 1;
                                             const int64_t nextInputRowBegin = diagHBase - nextDominantDiagonal * Hin;
@@ -481,15 +468,6 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                         } else {
                                             hasNextATile = false;
                                         }
-                                        if (!hasNextATile && prefetchNextA1) {
-                                            nextCoutBlock = 0;
-                                            nextDominantDiagonal = nextB1DiagHBase / Hin;
-                                            nextKd = nextDominantDiagonal < Kd ? nextDominantDiagonal : Kd - 1;
-                                            const int64_t nextInputRowBegin =
-                                                nextB1DiagHBase - nextDominantDiagonal * Hin;
-                                            nextKh =
-                                                nextInputRowBegin - Hout + 1 > 0 ? nextInputRowBegin - Hout + 1 : 0;
-                                        }
                                         const int64_t nextCoutBase = nextCoutBlock * coutSize;
                                         const uint16_t nextM = static_cast<uint16_t>(
                                             nextCoutBase + coutSize <= Cout ? coutSize : Cout - nextCoutBase);
@@ -497,7 +475,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                         // The first tile fills all slots here. Later tiles were
                                         // prefetched slot-by-slot at the tail of the preceding tile.
                                         const bool currentTilePrefetched = tilePrefetched;
-                                        if (!currentTilePrefetched && !a1TilePrefetched) {
+                                        if (!currentTilePrefetched) {
                                             for (uint32_t kw = 0; kw < A1_SLOT_COUNT; ++kw) {
                                                 const int64_t tapBase = kd * (Kh * Kw) + kh * Kw + kw;
                                                 const int64_t weightOffset =
@@ -510,7 +488,6 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(a1Ready[kw]);
                                             }
                                         }
-                                        a1TilePrefetched = false;
                                         tilePrefetched = false;
 
                                         // The preceding tile normally primes K-half 0 for
@@ -622,12 +599,12 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                                         if (nextOutputTile + 1 == outputTileCount && nextPart == 1) {
                                                             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(
                                                                 a1Reusable[nextKw]);
-                                                            if (hasNextATile || prefetchNextA1) {
+                                                            if (hasNextATile) {
                                                                 const int64_t nextTapBase =
                                                                     nextKd * (Kh * Kw) + nextKh * Kw + nextKw;
                                                                 const int64_t nextWeightOffset =
-                                                                    nextTapBase * (Cout * Cin) + nextCoutBase * Cin +
-                                                                    (hasNextATile ? cinBase : nextB1CinBase);
+                                                                    nextTapBase * (Cout * Cin) +
+                                                                    nextCoutBase * Cin + cinBase;
                                                                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(
                                                                     a1Reusable[nextKw]);
                                                                 AscendC::DataCopy(
@@ -720,9 +697,6 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                     }
                                 }
                             }
-                        }
-                        if (prefetchNextA1) {
-                            prefetchedA1Task = nextB1Task;
                         }
                     }
                 }
