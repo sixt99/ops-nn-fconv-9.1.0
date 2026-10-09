@@ -353,20 +353,6 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                 static_cast<int32_t>(tilingData.mmTiling.stepKb),
                 static_cast<int32_t>(tilingData.mmTiling.depthA1),
                 static_cast<int32_t>(tilingData.mmTiling.depthB1));
-    } else {
-        // The direct path currently uses only the shape fields from this tiling.
-        matmul_tiling::MatmulApiTiling mmTilingApi(ascendcPlatform);
-        mmTilingApi.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                             matmulDataType);
-        mmTilingApi.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                             matmulDataType);
-        mmTilingApi.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                             matmulDataType);
-        mmTilingApi.SetOrgShape(m, n, k);
-        mmTilingApi.SetShape(m, n / FCONV_BLOCK_DIM, k);
-        OP_CHECK_IF(mmTilingApi.GetTiling(tilingData.mmTiling) == -1,
-                    OP_LOGE(context->GetNodeName(), "Fconv matmul tiling generation failed."),
-                    return ge::GRAPH_FAILED);
     }
     tilingData.tileNum = blockDim;
 
