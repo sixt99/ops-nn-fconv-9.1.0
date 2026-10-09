@@ -149,38 +149,53 @@ void Finalize(int32_t deviceId, aclrtStream& stream)
 int executeBaselineConvolution(
     aclTensor* input, aclTensor* weight, aclTensor* golden, aclIntArray* strides, aclIntArray* pads,
     aclIntArray* dilations, aclIntArray* outPads, const std::vector<int64_t>& shapeResult,
-    aclrtStream& stream, aclDataType dataType)
+    aclrtStream& stream, aclDataType dataType, float* elapsedMs)
 {
-    uint64_t workspaceSize = 0;
-    aclOpExecutor* executor = nullptr;
+    constexpr int kNumIters = 3;
+    aclrtEvent startEvent{nullptr};
+    aclrtEvent stopEvent{nullptr};
+    ACL_CHECK(aclrtCreateEventWithFlag(&startEvent, ACL_EVENT_TIME_LINE));
+    ACL_CHECK(aclrtCreateEventWithFlag(&stopEvent, ACL_EVENT_TIME_LINE));
 
-    // Use explicit HF32 for an apples-to-apples comparison with FConv's HF32 MMADs.
-    auto ret = aclnnConvolutionGetWorkspaceSize(
-        input, weight, nullptr, strides, pads, dilations,
-        false, // transposed
-        outPads,
-        1, // groups
-        golden,
-        dataType == ACL_FLOAT ? kCubeMathTypeUseHf32 : kCubeMathTypeKeepDtype,
-        &workspaceSize, &executor);
-    CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnConvolutionGetWorkspaceSize failed. ERROR: %d\n", ret);
-                   return ret);
+    for (int iter = 0; iter < kNumIters; ++iter) {
+        uint64_t workspaceSize = 0;
+        aclOpExecutor* executor = nullptr;
 
-    void* workspaceAddr = nullptr;
-    std::unique_ptr<void, aclError (*)(void*)> workspaceAddrPtr(nullptr, aclrtFree);
-    uint64_t runtimeWorkspaceSize = (workspaceSize == 0) ? 1 : workspaceSize;
+        // Use explicit HF32 for an apples-to-apples comparison with FConv's HF32 MMADs.
+        auto ret = aclnnConvolutionGetWorkspaceSize(
+            input, weight, nullptr, strides, pads, dilations,
+            false, // transposed
+            outPads,
+            1, // groups
+            golden,
+            dataType == ACL_FLOAT ? kCubeMathTypeUseHf32 : kCubeMathTypeKeepDtype,
+            &workspaceSize, &executor);
+        CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnConvolutionGetWorkspaceSize failed. ERROR: %d\n", ret);
+                       return ret);
 
-    if (runtimeWorkspaceSize > 0) {
+        void* workspaceAddr = nullptr;
+        std::unique_ptr<void, aclError (*)(void*)> workspaceAddrPtr(nullptr, aclrtFree);
+        const uint64_t runtimeWorkspaceSize = (workspaceSize == 0) ? 1 : workspaceSize;
         ret = aclrtMalloc(&workspaceAddr, runtimeWorkspaceSize, ACL_MEM_MALLOC_HUGE_FIRST);
         CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("allocate workspace failed. ERROR: %d\n", ret); return ret);
         workspaceAddrPtr.reset(workspaceAddr);
+
+        if (iter == kNumIters - 1) {
+            ACL_CHECK(aclrtRecordEvent(startEvent, stream));
+        }
+        ret = aclnnConvolution(workspaceAddr, runtimeWorkspaceSize, executor, stream);
+        CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnConvolution failed. ERROR: %d\n", ret); return ret);
+        if (iter == kNumIters - 1) {
+            ACL_CHECK(aclrtRecordEvent(stopEvent, stream));
+        }
+
+        ret = aclrtSynchronizeStream(stream);
+        CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
     }
 
-    ret = aclnnConvolution(workspaceAddr, runtimeWorkspaceSize, executor, stream);
-    CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnConvolution failed. ERROR: %d\n", ret); return ret);
-
-    ret = aclrtSynchronizeStream(stream);
-    CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
+    ACL_CHECK(aclrtEventElapsedTime(elapsedMs, startEvent, stopEvent));
+    ACL_CHECK(aclrtDestroyEvent(startEvent));
+    ACL_CHECK(aclrtDestroyEvent(stopEvent));
 
     return ACL_SUCCESS;
 }
@@ -345,14 +360,20 @@ int aclnnFconvTest(
 
             double tflops = 2.0 * N * Cout * Dout * Hout * Wout * Cin * Kd * Kh * Kw / 1e12;
 
-            std::cout << "Convolution3d time: " << elapsedMs << " ms" << std::endl;
-            std::cout << "TFLOPs per sec.: " << (tflops / elapsedMs * 1e3) << " TFLOP/s" << std::endl;
+            std::cout << "Fconv time: " << elapsedMs << " ms" << std::endl;
+            std::cout << "Fconv TFLOP/s: " << (tflops / elapsedMs * 1e3) << " TFLOP/s" << std::endl;
 
             // ---- Correctness check against standard Convolution ----
+            float baselineElapsedMs = 0.0f;
             ret = executeBaselineConvolution(
-                input, weight, golden, strides, pads, dilations, outPads, shapeResult, stream, dataType);
+                input, weight, golden, strides, pads, dilations, outPads, shapeResult, stream, dataType,
+                &baselineElapsedMs);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("executeBaselineConvolution failed. ERROR: %d\n", ret);
                            return ret);
+            std::cout << "Native convolution time: " << baselineElapsedMs << " ms" << std::endl;
+            std::cout << "Native convolution TFLOP/s: " << (tflops / baselineElapsedMs * 1e3) << " TFLOP/s"
+                      << std::endl;
+            std::cout << "Fconv speedup over native: " << (baselineElapsedMs / elapsedMs) << "x" << std::endl;
 
             // Compare result vs golden on host
             std::vector<T> goldenHost(size, EncodeValue<T>(0.0f, dataType));
