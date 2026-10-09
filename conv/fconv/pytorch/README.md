@@ -63,24 +63,23 @@ enable_conv3d_patch()
 Only supported calls dispatch to Fconv. Other calls use native
 `torch.nn.functional.conv3d`, with counters available from `get_stats()`.
 
-The current Fconv kernel requires NCDHW float32 tensors, batch size one, stride
-and dilation one, groups one, and its current pointwise/direct tiling shape
-constraints. Only zero padding dispatches to Fconv; calls with nonzero padding
-fall back to the native convolution without changing the input tensor. Bias is
-added around the core call. Set `FCONV_STRICT_SHAPES=1` to turn unsupported
-calls into errors.
+The current Fconv kernel supports NCDHW float32, float16, and bfloat16 tensors,
+batch size one, stride and dilation one, groups one, and its current
+pointwise/direct tiling shape constraints. Only zero padding dispatches to
+Fconv; calls with nonzero padding fall back to the native convolution without
+changing the input tensor. Bias is added around the core call. Set
+`FCONV_STRICT_SHAPES=1` to turn unsupported calls into errors.
 
-For integration testing with FP16/BF16 inference, set
-`FCONV_ALLOW_DTYPE_CAST=1`. Eligible convolutions are cast to FP32 for Fconv and
-the result is cast back. The exit report counts these as `dtype_cast_calls`.
-This bridge proves end-to-end replacement but should not be used for performance
-claims; native FP16/BF16 kernel support is the production solution.
+Eligible tensors are normalized to the base ACL `ND` physical format before
+dispatch. This is required because a tensor can be logically contiguous while
+TorchNPU still stores it in a private blocked format used by model inference;
+the prebuilt Fconv kernels accept base `ND`/`NCDHW` tensors.
 
 Set `FCONV_LOG_SHAPES=1` to print one JSON record immediately before every
-native Fconv dispatch. The record includes a process-local attempt number and
-the actual post-cast input, weight and output shapes. Because the record is
-emitted before launching the operator, the last record identifies a call that
-fails before it can appear as a completed profiler entry.
+native Fconv dispatch. The record includes a process-local attempt number, the
+input, weight and output shapes, and original and dispatch ACL storage formats.
+Because the record is emitted before launching the operator, the last record
+identifies a call that fails before it can appear as a completed profiler entry.
 
 The C++ extension calls `aclnnFconv` through TorchNPU's
 `EXEC_NPU_CMD_EXT` C++-extension helper. TorchNPU handles custom OPP symbol

@@ -13,12 +13,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
-import torch_npu  # noqa: F401  # Register and initialize the TorchNPU backend.
+import torch_npu  # Register and initialize the TorchNPU backend.
 import torch.nn.functional as F
 from torch import Tensor, nn
 
 
 Triple = tuple[int, int, int]
+_ACL_FORMAT_ND = 2
 _loaded = False
 _load_error: BaseException | None = None
 _stats_lock = threading.Lock()
@@ -114,6 +115,26 @@ def _triple(value: int | Sequence[int], name: str) -> Triple:
 def _padding_tuple(padding: int | Sequence[int]) -> tuple[int, ...]:
     depth, height, width = _triple(padding, "padding")
     return (width, width, height, height, depth, depth)
+
+
+def _npu_format(tensor: Tensor) -> int:
+    """Return the tensor's physical ACL storage format."""
+    return int(torch_npu.get_npu_format(tensor))
+
+
+def _as_nd(tensor: Tensor) -> Tensor:
+    """Make a logically contiguous tensor with base ND physical storage.
+
+    ``Tensor.contiguous()`` only guarantees PyTorch strides on TorchNPU. A
+    model tensor can remain in a private blocked format (for example
+    NDC1HWC0/FRACTAL_Z_3D), for which Fconv has no prebuilt binary. Explicitly
+    normalizing the physical format prevents aclnn from producing an executor
+    with a null ``binInfo``.
+    """
+    tensor = tensor.contiguous()
+    if _npu_format(tensor) != _ACL_FORMAT_ND:
+        tensor = torch_npu.npu_format_cast(tensor, _ACL_FORMAT_ND)
+    return tensor
 
 
 def unsupported_reason(
@@ -213,8 +234,10 @@ def fconv3d(
             padding = 0
         return F.conv3d(input, weight, bias, stride, padding, dilation, groups)
 
-    contiguous_input = input.contiguous()
-    contiguous_weight = weight.contiguous()
+    input_format = _npu_format(input)
+    weight_format = _npu_format(weight)
+    contiguous_input = _as_nd(input)
+    contiguous_weight = _as_nd(weight)
     with _stats_lock:
         _fconv_attempts += 1
         attempt = _fconv_attempts
@@ -237,7 +260,11 @@ def fconv3d(
                     "weight_shape": list(contiguous_weight.shape),
                     "output_shape": list(output_shape),
                     "input_dtype": str(contiguous_input.dtype),
+                    "input_format": input_format,
+                    "dispatch_input_format": _npu_format(contiguous_input),
                     "weight_dtype": str(contiguous_weight.dtype),
+                    "weight_format": weight_format,
+                    "dispatch_weight_format": _npu_format(contiguous_weight),
                     "result_dtype": str(input.dtype),
                     "device": str(contiguous_input.device),
                     "bias": bias is not None,
@@ -328,9 +355,13 @@ def patch_enabled() -> bool:
 
 def _report() -> None:
     stats = get_stats()
-    print(format_stats(), flush=True)
-    if stats.fconv_calls == 0:
-        print("fconv_npu warning: no Conv3d call used Fconv.", flush=True)
+    try:
+        print(format_stats(), flush=True)
+        if stats.fconv_calls == 0:
+            print("fconv_npu warning: no Conv3d call used Fconv.", flush=True)
+    except (OSError, ValueError):
+        # Profilers can close stdout before Python runs atexit callbacks.
+        pass
 
 
 __all__ = [

@@ -38,6 +38,20 @@ class FconvTests(unittest.TestCase):
         )
         self.assertEqual(get_stats().fconv_calls, 1)
 
+    def test_direct_npu_private_formats_are_normalized(self) -> None:
+        input = torch.randn(1, 32, 3, 18, 18, dtype=torch.bfloat16, device="npu")
+        weight = torch.randn(16, 32, 3, 3, 3, dtype=torch.bfloat16, device="npu")
+        input = torch_npu.npu_format_cast(input, 32)  # ACL_FORMAT_NDC1HWC0
+        weight = torch_npu.npu_format_cast(weight, 33)  # ACL_FORMAT_FRACTAL_Z_3D
+        expected = torch.nn.functional.conv3d(input, weight)
+        actual = fconv3d(input, weight, strict=True)
+        torch.npu.synchronize()
+        torch.testing.assert_close(
+            actual.float().cpu(), expected.float().cpu(), rtol=2e-2, atol=2e-2
+        )
+        self.assertEqual(torch_npu.get_npu_format(actual), 2)
+        self.assertEqual(get_stats().fconv_calls, 1)
+
     def test_direct_npu_with_bias(self) -> None:
         input = torch.randn(1, 32, 3, 18, 18, dtype=torch.float32, device="npu")
         weight = torch.randn(16, 32, 3, 3, 3, dtype=torch.float32, device="npu")
