@@ -330,8 +330,14 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             // D and H are contiguous in packed GM, so tile them as one row dimension.
             const int64_t fusedRows = Din * Hin;
             const int64_t diagonalGroupCount = (fusedRows + numDiag - 1) / numDiag;
+            const int64_t totalB1Tasks = cinBlockCount * diagonalGroupCount;
             const int64_t packedChannelStride = Din * Hin * Win * CHANNEL_BLOCK;
+            AscendC::DataCopyParams copyBRows{};
+            copyBRows.blockLen = static_cast<uint16_t>(Win);
+            copyBRows.srcStride = 0;
+            copyBRows.dstStride = 0;
             bool fixPending = false;
+            int64_t prefetchedB1Task = -1;
 
             if constexpr (sizeof(InputT) == sizeof(float)) {
                 AscendC::SetHF32Mode(true);
@@ -362,33 +368,63 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                     const int64_t diagHNow = diagHBase + numDiag <= fusedRows ? numDiag : fusedRows - diagHBase;
 
                     if (diagHNow > 0) {
+                        const bool b1WasPrefetched = b1TaskId == prefetchedB1Task;
+                        if (b1WasPrefetched) {
+                            prefetchedB1Task = -1;
+                        }
+
+                        // Advance from this core's final Cout block to its next item in the
+                        // flattened (B1 slab, Cout block) schedule.
+                        const int64_t lastCoutBlock = firstCoutBlock +
+                            (coutBlockCount - 1 - firstCoutBlock) / coreCount * coreCount;
+                        const int64_t nextFlatTask = flatTaskBase + lastCoutBlock + coreCount;
+                        const int64_t nextB1Task = nextFlatTask < totalB1Tasks * coutBlockCount ?
+                                                       nextFlatTask / coutBlockCount : -1;
+
+                        int64_t nextB1CinBase = 0;
+                        int64_t nextB1CinNow = 0;
+                        int64_t nextB1DiagHBase = 0;
+                        int64_t nextB1DiagHNow = 0;
+                        if (nextB1Task >= 0) {
+                            const int64_t nextB1CinBlock = nextB1Task / diagonalGroupCount;
+                            const int64_t nextB1DiagonalGroup = nextB1Task % diagonalGroupCount;
+                            nextB1CinBase = nextB1CinBlock * cinSize;
+                            nextB1CinNow = nextB1CinBase + cinSize <= Cin ? cinSize : Cin - nextB1CinBase;
+                            nextB1DiagHBase = nextB1DiagonalGroup * numDiag;
+                            nextB1DiagHNow = nextB1DiagHBase + numDiag <= fusedRows ?
+                                                numDiag : fusedRows - nextB1DiagHBase;
+                        }
+                        const bool prefetchNextB1 =
+                            nextB1Task >= 0 && diagHNow == numDiag && nextB1DiagHNow == numDiag &&
+                            nextB1CinNow == cinNow;
+
                         /**************************************************************************** */
                         // Packed GM -> B1 once for the complete input width.  CATLASS uses the
                         // same NC1HWC0 copy: one C0-wide position is one 32-byte block.
                         // B1 layout: [cinNow / C0][padded fused D*H rows][Win][C0].
-                        // All previous B1 -> L0B reads must finish before B1 is overwritten.
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
+                        if (!b1WasPrefetched) {
+                            // All previous B1 -> L0B reads must finish before B1 is overwritten.
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
 
-                        AscendC::DataCopyParams copyB{};
-                        copyB.blockCount = static_cast<uint16_t>(diagHNow);
-                        copyB.blockLen = static_cast<uint16_t>(Win);
-                        copyB.srcStride = 0;
-                        copyB.dstStride = 0;
+                            copyBRows.blockCount = static_cast<uint16_t>(diagHNow);
 
-                        for (uint32_t ci = 0; ci < static_cast<uint32_t>(cinNow); ci += CHANNEL_BLOCK) {
-                            const int64_t srcOffset = ((cinBase + ci) / CHANNEL_BLOCK) * packedChannelStride +
-                                                      diagHBase * Win * CHANNEL_BLOCK;
-                            const uint32_t dstOffset =
-                                (ci / CHANNEL_BLOCK) * static_cast<uint32_t>(b1ChannelStride) * CHANNEL_BLOCK;
-                            AscendC::DataCopy(b1Local[dstOffset], inputPackedGm[srcOffset], copyB);
+                            for (uint32_t ci = 0; ci < static_cast<uint32_t>(cinNow); ci += CHANNEL_BLOCK) {
+                                const int64_t srcOffset = ((cinBase + ci) / CHANNEL_BLOCK) * packedChannelStride +
+                                                          diagHBase * Win * CHANNEL_BLOCK;
+                                const uint32_t dstOffset =
+                                    (ci / CHANNEL_BLOCK) * static_cast<uint32_t>(b1ChannelStride) * CHANNEL_BLOCK;
+                                AscendC::DataCopy(b1Local[dstOffset], inputPackedGm[srcOffset], copyBRows);
+                            }
+
+                            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
                         }
-
-                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
                         /**************************************************************************** */
 
                         bool tilePrefetched = false;
+                        bool b1CopyInFlight = false;
+                        uint32_t b1PrefetchedRows = 0;
                         const int64_t diagonalEnd = diagHBase + diagHNow;
 
                         // This loop defines M dimension in L0A x L0B.
@@ -593,6 +629,71 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                                             nextTileBegin, nextN);
                                                         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(aReady[nextPart]);
 
+                                                        // On the final local B1 sweep, replace every complete
+                                                        // input row whose last B1 -> L0B read was issued above.
+                                                        // A flattened N tile can finish several rows at once.
+                                                        if (prefetchNextB1 && coutBlock == lastCoutBlock &&
+                                                            kd == kdEnd && nextKw + 1 == A1_SLOT_COUNT &&
+                                                            nextPart == 1) {
+                                                            const uint32_t nextTileEnd = nextTileBegin + nextN;
+                                                            const uint32_t completedRowBegin =
+                                                                nextTileBegin / static_cast<uint32_t>(Wout);
+                                                            const uint32_t completedRowEnd =
+                                                                nextTileEnd / static_cast<uint32_t>(Wout);
+
+                                                            uint32_t firstDeadOutputRow = 0;
+                                                            uint32_t deadRowCount = 0;
+                                                            if (kh == khEnd) {
+                                                                firstDeadOutputRow = completedRowBegin;
+                                                                deadRowCount = completedRowEnd - completedRowBegin;
+                                                            } else if (completedRowBegin == 0 && completedRowEnd > 0) {
+                                                                // Before khEnd, only input row kh reaches its final
+                                                                // use, through output row zero.
+                                                                firstDeadOutputRow = 0;
+                                                                deadRowCount = 1;
+                                                            }
+
+                                                            const int64_t firstDeadRow = dominantDiagonal * Hin +
+                                                                firstDeadOutputRow + kh - diagHBase;
+                                                            if (deadRowCount > 0 && firstDeadRow >= 0 &&
+                                                                firstDeadRow + deadRowCount <= diagHNow) {
+                                                                if (b1CopyInFlight) {
+                                                                    AscendC::WaitFlag<
+                                                                        AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
+                                                                }
+                                                                AscendC::SetFlag<
+                                                                    AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
+                                                                AscendC::WaitFlag<
+                                                                    AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
+
+                                                                copyBRows.blockCount =
+                                                                    static_cast<uint16_t>(deadRowCount);
+                                                                for (uint32_t ci = 0;
+                                                                     ci < static_cast<uint32_t>(nextB1CinNow);
+                                                                     ci += CHANNEL_BLOCK) {
+                                                                    const int64_t srcOffset =
+                                                                        ((nextB1CinBase + ci) / CHANNEL_BLOCK) *
+                                                                            packedChannelStride +
+                                                                        (nextB1DiagHBase + firstDeadRow) *
+                                                                            Win * CHANNEL_BLOCK;
+                                                                    const uint32_t dstOffset =
+                                                                        (ci / CHANNEL_BLOCK) *
+                                                                            static_cast<uint32_t>(b1ChannelStride) *
+                                                                            CHANNEL_BLOCK +
+                                                                        static_cast<uint32_t>(firstDeadRow) *
+                                                                            static_cast<uint32_t>(Win) *
+                                                                            CHANNEL_BLOCK;
+                                                                    AscendC::DataCopy(
+                                                                        b1Local[dstOffset], inputPackedGm[srcOffset],
+                                                                        copyBRows);
+                                                                }
+                                                                AscendC::SetFlag<
+                                                                    AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
+                                                                b1CopyInFlight = true;
+                                                                b1PrefetchedRows += deadRowCount;
+                                                            }
+                                                        }
+
                                                         // The final read of one kw slot happens while K-half 0
                                                         // computes. Replace that slot immediately; its K-half 1
                                                         // MMAD will consume the copy already resident in L0A.
@@ -697,6 +798,13 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                     }
                                 }
                             }
+                        }
+                        if (b1CopyInFlight) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
+                        }
+                        if (b1PrefetchedRows == static_cast<uint32_t>(nextB1DiagHNow) &&
+                            b1PrefetchedRows != 0) {
+                            prefetchedB1Task = nextB1Task;
                         }
                     }
                 }
