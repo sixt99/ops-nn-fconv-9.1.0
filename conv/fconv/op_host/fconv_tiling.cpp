@@ -15,7 +15,9 @@
 
 #include "log/log.h"
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include "util/math_util.h"
 #include "op_host/tiling_util.h"
@@ -34,7 +36,9 @@ struct FconvCompileInfo {};
 namespace {
 constexpr uint32_t FCONV_DIRECT_TILING_KEY = 0;
 constexpr uint32_t FCONV_POINTWISE_MATMUL_TILING_KEY = 1;
-constexpr uint32_t FCONV_BLOCK_DIM = 20; // Amount of cores started
+constexpr uint32_t FCONV_DEFAULT_BLOCK_DIM = 20;
+constexpr uint32_t FCONV_MAX_BLOCK_DIM = 20;
+constexpr char FCONV_BLOCK_DIM_ENV[] = "FCONV_BLOCK_DIM";
 constexpr int64_t FCONV_MATMUL_N_ALIGNMENT = 16;
 constexpr int64_t FCONV_WIDE_N_THRESHOLD = 65536;
 constexpr int64_t FCONV_WIDE_N_TO_M_RATIO = 8;
@@ -45,6 +49,23 @@ constexpr size_t DIM_C = 1;
 constexpr size_t DIM_D = 2;
 constexpr size_t DIM_H = 3;
 constexpr size_t DIM_W = 4;
+
+uint32_t GetFconvBlockDim()
+{
+    const char *envValue = std::getenv(FCONV_BLOCK_DIM_ENV);
+    if (envValue == nullptr || envValue[0] == '\0') {
+        return FCONV_DEFAULT_BLOCK_DIM;
+    }
+
+    errno = 0;
+    char *parseEnd = nullptr;
+    const unsigned long parsedValue = std::strtoul(envValue, &parseEnd, 10);
+    if (errno != 0 || parseEnd == envValue || *parseEnd != '\0' ||
+        parsedValue == 0 || parsedValue > FCONV_MAX_BLOCK_DIM) {
+        return FCONV_DEFAULT_BLOCK_DIM;
+    }
+    return static_cast<uint32_t>(parsedValue);
+}
 
 int64_t GetShapeElementCount(const gert::StorageShape *shape)
 {
@@ -117,7 +138,8 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     // The direct-convolution path uses one AIC and two AIVs per block. The
     // pointwise path below is a pure multicore Matmul and uses AICs only.
-    uint32_t blockDim = FCONV_BLOCK_DIM;
+    const uint32_t requestedBlockDim = GetFconvBlockDim();
+    uint32_t blockDim = requestedBlockDim;
     OP_CHECK_IF(blockDim == 0,
                 OP_LOGE(context->GetNodeName(), "Fconv requires available AIC/AIV core groups."),
                 return ge::GRAPH_FAILED);
@@ -172,7 +194,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
     // const size_t l0bElems = static_cast<size_t>(cinSize) * static_cast<size_t>(tilingData.Wout);
     // const size_t l0cElems = static_cast<size_t>(coutSize) * static_cast<size_t>(tilingData.Wout);
     // const size_t fconvMode3ScratchSize = (l1InputElems + l0aElems + l0bElems + l0cElems) * sizeof(float) *
-    //                                      static_cast<size_t>(FCONV_BLOCK_DIM);
+    //                                      static_cast<size_t>(requestedBlockDim);
 
 
 
@@ -290,7 +312,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
 
     if (isPointwise) {
         matmul_tiling::MultiCoreMatmulTiling mmTilingApi(ascendcPlatform);
-        mmTilingApi.SetDim(FCONV_BLOCK_DIM);
+        mmTilingApi.SetDim(requestedBlockDim);
         mmTilingApi.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
                             matmulDataType);
         mmTilingApi.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
@@ -321,7 +343,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
         const bool useWideNSplit = n >= FCONV_WIDE_N_THRESHOLD &&
             n / FCONV_WIDE_N_TO_M_RATIO >= m;
         if (useWideNSplit) {
-            const int64_t nPerCore = (n + FCONV_BLOCK_DIM - 1) / FCONV_BLOCK_DIM;
+            const int64_t nPerCore = (n + requestedBlockDim - 1) / requestedBlockDim;
             const int64_t alignedNPerCore =
                 (nPerCore + FCONV_MATMUL_N_ALIGNMENT - 1) /
                 FCONV_MATMUL_N_ALIGNMENT * FCONV_MATMUL_N_ALIGNMENT;
@@ -333,7 +355,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                     OP_LOGE(context->GetNodeName(), "Fconv pointwise Matmul tiling generation failed."),
                     return ge::GRAPH_FAILED);
         blockDim = tilingData.mmTiling.usedCoreNum;
-        OP_CHECK_IF(blockDim == 0 || blockDim > FCONV_BLOCK_DIM,
+        OP_CHECK_IF(blockDim == 0 || blockDim > requestedBlockDim,
                     OP_LOGE(context->GetNodeName(), "Fconv pointwise Matmul produced an invalid core count."),
                     return ge::GRAPH_FAILED);
         OP_LOGI(context->GetNodeName(),
