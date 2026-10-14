@@ -15,8 +15,8 @@ compact = "".join(source.split())
 for expression in (
     "AscendC::TEventIDa1Ready[A1_SLOT_COUNT]{};",
     "AscendC::TEventIDa1Reusable[A1_SLOT_COUNT]{};",
-    "constuint32_tbSlotElements=static_cast<uint32_t>(cinSize/2*Wout);",
-    "constuint16_thalfK=K/2;",
+    "constuint32_tbSlotElements=static_cast<uint32_t>(cinSize/2*OUTPUT_TILE_SIZE);",
+    "constuint16_thalfK=K>>1;",
     "mm.n=N;",
     "mm.k=halfK;",
     "mm.cmatrixInitVal=kw==0&&kPart==0;",
@@ -31,23 +31,29 @@ for expression in (
     "WaitFlag<AscendC::HardEvent::MTE1_MTE2>(a1Reusable[nextKw])",
     "SetFlag<AscendC::HardEvent::MTE2_MTE1>(a1Ready[nextKw])",
     "a1Local[nextKw*A1_SLOT_ELEMENTS]",
+    "for(int64_tkd=0;kd<Kd;++kd)",
+    "for(int64_tkh=0;kh<Kh;++kh)",
+    "for(int64_tdominantDiagonal=firstDominantDiagonal;",
+    "constboolhasNextWorkItem=outputTile+1<outputTileCount||hasNextSection;",
     "int64_tprefetchedA1Task=-1;",
     "boola1TilePrefetched=taskId==prefetchedA1Task;",
-    "constboolprefetchNextA1=nextB1Task<totalB1Tasks&&nextB1CinNow==cinNow;",
+    "constint64_tnextB1CoutBlock=nextB1Task>=0?nextFlatTask%coutBlockCount:0;",
+    "constboolprefetchNextA1=nextB1Task>=0&&nextB1CinNow==cinNow;",
+    "for(int64_tcb=coutBlock;cb<coutBlockCount&&!hasNextATile;cb+=coreCount)",
+    "nextCoutBlock=nextB1CoutBlock;",
     "if(!hasNextATile&&prefetchNextA1)",
     "if(!currentTilePrefetched&&!a1TilePrefetched)",
     "if(hasNextATile||prefetchNextA1)",
-    "nextTapBase*(Cout*Cin)+nextCoutBase*Cin+(hasNextATile?cinBase:nextB1CinBase)",
+    "(hasNextATile?cinBase:nextB1CinBase)",
     "prefetchedA1Task=nextB1Task;",
     "constboolcurrentTilePrefetched=tilePrefetched;",
     "elseif(hasNextATile)",
     "tilePrefetched=true;",
     "AscendC::LoadData2DParamsnextLoadA=loadA;",
     "nextLoadA.srcStride=static_cast<uint16_t>(nextMBlocks);",
-    "constuint32_tnextFirstDiagonal=static_cast<uint32_t>(nextDominantDiagonal*Hin+nextRowBegin+nextKh-diagHBase);",
-    "constuint32_tbKBlocks=halfK/BLOCK_COLS;",
-    "nextPart*bKBlocks+ki",
-    "constuint32_tdstOffset=ki*BLOCK_COLS*N;",
+    "nextWorkDominantDiagonal=nextSectionDiagonal;",
+    "constuint32_tbKBlocks=halfK/CHANNEL_BLOCK;",
+    "LoadFusedHoutWoutTile(",
     "loadB.ifTranspose=false;",
     "fix.nSize=N;",
 ):
@@ -204,12 +210,11 @@ def check(m_size, k_size, n_size, rows, tiles):
 
 
 def check_a1_task_prefetch(cin_sizes):
-    """A1 crosses compatible slab boundaries without claiming that L0 was primed."""
+    """Compatible tasks hand all three A1 slots to the next task."""
     ready = [0, 0, 0]
     reusable = [1, 1, 1]
     prefetched_task = -1
     cold_starts = []
-    cross_prefetches = []
 
     for task, cin_now in enumerate(cin_sizes):
         was_prefetched = task == prefetched_task
@@ -222,26 +227,22 @@ def check_a1_task_prefetch(cin_sizes):
                 reusable[kw] = 0
                 ready[kw] = 1
 
-        # The task consumes every A1 slot. Its final reads release the slots
-        # at the three distinct kw/K0 points used by the kernel.
         for kw in range(3):
             assert ready[kw]
             ready[kw] = 0
             reusable[kw] = 1
 
         if task + 1 < len(cin_sizes) and cin_sizes[task + 1] == cin_now:
-            for issue_step, kw in zip((0, 2, 4), range(3)):
+            for kw in range(3):
                 assert reusable[kw]
                 reusable[kw] = 0
                 ready[kw] = 1
-                cross_prefetches.append((task, issue_step, kw))
             prefetched_task = task + 1
 
-    assert cold_starts == [0] + [i for i in range(1, len(cin_sizes))
-                                 if cin_sizes[i] != cin_sizes[i - 1]]
+    assert cold_starts == [0] + [
+        i for i in range(1, len(cin_sizes)) if cin_sizes[i] != cin_sizes[i - 1]
+    ]
     assert all(reusable[kw] == (not ready[kw]) for kw in range(3))
-    assert len(cross_prefetches) == 3 * sum(
-        cin_sizes[i] == cin_sizes[i + 1] for i in range(len(cin_sizes) - 1))
 
 
 schedule_cases = (
@@ -258,5 +259,5 @@ cases = len(schedule_cases)
 
 print(
     f"PASS: {cases} three-kw K-split L0 schedules; exact multi-tile GEMM "
-    "results, cross-slab A1 prefetch, slot bounds, and balanced events"
+    "results, cross-depth/cross-slab A reuse, slot bounds, and balanced events"
 )

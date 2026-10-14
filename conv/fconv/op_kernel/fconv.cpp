@@ -28,19 +28,16 @@ using namespace AscendC;
 // intrinsicsCheck enabled because the ND B row is Dout * Hout * Wout and may
 // exceed the 16-bit MTE2 instruction limit. Unit flags reduce synchronization
 // overhead without changing the matrix layout or numerical operation.
-constexpr static auto FCONV_POINTWISE_MM_CFG =
-    GetMDLConfig(true, false, 0, false, false, false, true);
+constexpr static auto FCONV_POINTWISE_MM_CFG = GetMDLConfig(true, false, 0, false, false, false, true);
 
 // Load one flattened Hout x Wout tile into L0B. Each iteration moves one
 // C0 x 16 B fractal. Wout and tile boundaries are 16-element aligned,
 // so a fractal never crosses an input-row boundary even when the tile does.
 template <typename T>
 __aicore__ inline void LoadFusedHoutWoutTile(
-    const AscendC::LocalTensor<T>& dst, const AscendC::LocalTensor<T>& src,
-    const AscendC::LoadData2DParams& baseParams, uint32_t kPart, uint32_t bKBlocks,
-    uint32_t b1ChannelStride, uint32_t win, uint32_t wout, uint32_t dominantDiagonal,
-    uint32_t hin, uint32_t kh, uint32_t diagHBase, uint32_t kw,
-    uint32_t tileBegin, uint16_t tileN)
+    const AscendC::LocalTensor<T>& dst, const AscendC::LocalTensor<T>& src, const AscendC::LoadData2DParams& baseParams,
+    uint32_t kPart, uint32_t bKBlocks, uint32_t b1ChannelStride, uint32_t win, uint32_t wout, uint32_t dominantDiagonal,
+    uint32_t hin, uint32_t kh, uint32_t diagHBase, uint32_t kw, uint32_t tileBegin, uint16_t tileN)
 {
     constexpr uint32_t BLOCK_COLS = 32 / sizeof(T);
     constexpr uint32_t BLOCK_ELEMENTS = 16 * BLOCK_COLS;
@@ -56,8 +53,7 @@ __aicore__ inline void LoadFusedHoutWoutTile(
     uint32_t nFractal = 0;
     while (cursor < tileEnd) {
         const uint32_t outputRow = cursor / wout;
-        const uint32_t fragmentEnd =
-            tileEnd < (outputRow + 1) * wout ? tileEnd : (outputRow + 1) * wout;
+        const uint32_t fragmentEnd = tileEnd < (outputRow + 1) * wout ? tileEnd : (outputRow + 1) * wout;
         const uint32_t diagonal = dominantDiagonal * hin + outputRow + kh - diagHBase;
 
         for (; cursor < fragmentEnd; cursor += 16, ++nFractal) {
@@ -98,26 +94,23 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
         inputGm.SetGlobalBuffer(reinterpret_cast<__gm__ InputT*>(x), mmTiling->Kb * mmTiling->N);
         outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(y), mmTiling->M * mmTiling->N);
 
-        const uint32_t mBlockCount =
-            (mmTiling->M + mmTiling->singleCoreM - 1) / mmTiling->singleCoreM;
+        const uint32_t mBlockCount = (mmTiling->M + mmTiling->singleCoreM - 1) / mmTiling->singleCoreM;
         const uint32_t mBlock = blockIdx % mBlockCount;
         const uint32_t nBlock = blockIdx / mBlockCount;
         const uint64_t mOffset = static_cast<uint64_t>(mBlock) * mmTiling->singleCoreM;
         const uint64_t nOffset = static_cast<uint64_t>(nBlock) * mmTiling->singleCoreN;
         const uint32_t currentM = static_cast<uint32_t>(
-            mmTiling->M - mOffset < mmTiling->singleCoreM ?
-                mmTiling->M - mOffset : mmTiling->singleCoreM);
+            mmTiling->M - mOffset < mmTiling->singleCoreM ? mmTiling->M - mOffset : mmTiling->singleCoreM);
         const uint32_t currentN = static_cast<uint32_t>(
-            mmTiling->N - nOffset < mmTiling->singleCoreN ?
-                mmTiling->N - nOffset : mmTiling->singleCoreN);
+            mmTiling->N - nOffset < mmTiling->singleCoreN ? mmTiling->N - nOffset : mmTiling->singleCoreN);
 
         AscendC::TPipe pipe;
         matmul::Matmul<
             matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, WeightT>,
             matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, InputT>,
             matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, OutputT>,
-            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>,
-            FCONV_POINTWISE_MM_CFG> mm;
+            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>, FCONV_POINTWISE_MM_CFG>
+            mm;
         REGIST_MATMUL_OBJ(&pipe, GetSysWorkSpacePtr(), mm, mmTiling);
         mm.SetOrgShape(mmTiling->M, mmTiling->N, mmTiling->Ka, mmTiling->Kb);
         if (currentM < mmTiling->singleCoreM || currentN < mmTiling->singleCoreN) {
@@ -153,7 +146,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
         const int64_t gemmN = N * Dout * Hout * Wout;
         const int64_t gemmK = Cin * Kd * Kh * Kw;
 
-        __gm__ WeightT * weights = reinterpret_cast<__gm__ WeightT*>(filter);
+        __gm__ WeightT* weights = reinterpret_cast<__gm__ WeightT*>(filter);
 
         AscendC::GlobalTensor<InputT> inputGm;
         AscendC::GlobalTensor<WeightT> weightsGm;
@@ -174,11 +167,8 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             const int64_t totalOutputElems = gemmM * gemmN;
             const int64_t totalVecCores = AscendC::GetBlockNum() * AscendC::GetSubBlockNum();
             const int64_t coreLinear = AscendC::GetBlockIdx();
-            for (
-                int64_t outBase = coreLinear * ZERO_TILE_ELEMS;
-                outBase < totalOutputElems;
-                outBase += totalVecCores * ZERO_TILE_ELEMS
-            ) {
+            for (int64_t outBase = coreLinear * ZERO_TILE_ELEMS; outBase < totalOutputElems;
+                 outBase += totalVecCores * ZERO_TILE_ELEMS) {
                 const int64_t remain = totalOutputElems - outBase;
                 const uint32_t copyElems = static_cast<uint32_t>(remain > ZERO_TILE_ELEMS ? ZERO_TILE_ELEMS : remain);
                 AscendC::DataCopyExtParams zeroCopyParams;
@@ -200,10 +190,9 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
         const uint64_t weightTaps = static_cast<uint64_t>(Kd) * Kh * Kw;
         constexpr uint64_t GM_BLOCK_ELEMENTS = 32 / sizeof(WeightT);
         const uint64_t weightsWorkspaceElements =
-            (weightTaps * static_cast<uint64_t>(Cout) * Cin + GM_BLOCK_ELEMENTS - 1u) /
-            GM_BLOCK_ELEMENTS * GM_BLOCK_ELEMENTS;
-        __gm__ WeightT* weightsTransposed =
-            weightTaps == 1 ? weights : reinterpret_cast<__gm__ WeightT*>(workspace);
+            (weightTaps * static_cast<uint64_t>(Cout) * Cin + GM_BLOCK_ELEMENTS - 1u) / GM_BLOCK_ELEMENTS *
+            GM_BLOCK_ELEMENTS;
+        __gm__ WeightT* weightsTransposed = weightTaps == 1 ? weights : reinterpret_cast<__gm__ WeightT*>(workspace);
         AscendC::GlobalTensor<WeightT> weightsTransposedGm;
         weightsTransposedGm.SetGlobalBuffer(weightsTransposed, weightTaps * Cout * Cin);
 
@@ -217,10 +206,8 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             {
                 FconvInputPack<InputT> inputPack;
                 inputPackTasks = inputPack.Run(
-                    pipe, inputGm, inputPackedGm,
-                    static_cast<uint64_t>(N), static_cast<uint64_t>(Cin),
-                    static_cast<uint64_t>(Din) * Hin * Win,
-                    tilingData.inputPackSpatialTile);
+                    pipe, inputGm, inputPackedGm, static_cast<uint64_t>(N), static_cast<uint64_t>(Cin),
+                    static_cast<uint64_t>(Din) * Hin * Win, tilingData.inputPackSpatialTile);
             }
             if (weightTaps > 1) {
                 // Only workers that owned input tiles initialized this TPipe.
@@ -230,10 +217,9 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                     pipe.Reset();
                 }
                 FconvWeightTranspose<WeightT> weightTranspose;
-                weightTranspose.Run(pipe, weightsGm, weightsTransposedGm,
-                                    static_cast<uint64_t>(Cout) * Cin, weightTaps,
-                                    tilingData.weightTransposeTapTile, tilingData.weightTransposeChannelTile,
-                                    inputPackTasks);
+                weightTranspose.Run(
+                    pipe, weightsGm, weightsTransposedGm, static_cast<uint64_t>(Cout) * Cin, weightTaps,
+                    tilingData.weightTransposeTapTile, tilingData.weightTransposeChannelTile, inputPackTasks);
             }
         }
 
@@ -250,8 +236,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             constexpr uint32_t BLOCK_ROWS = 16;
             constexpr uint32_t BLOCK_COLS = 32 / sizeof(InputT);
             constexpr uint32_t BLOCK_ELEMENTS = BLOCK_ROWS * BLOCK_COLS;
-            constexpr int64_t A1_RESERVED_BYTES =
-                A1_SLOT_COUNT * A1_SLOT_ELEMENTS * sizeof(WeightT);
+            constexpr int64_t A1_RESERVED_BYTES = A1_SLOT_COUNT * A1_SLOT_ELEMENTS * sizeof(WeightT);
             const int64_t B1_RESERVED_BYTES = static_cast<int64_t>(l1Bytes) - A1_RESERVED_BYTES;
 
             const int64_t coutSize = Cout < 128 ? Cout : 128;
@@ -282,22 +267,21 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
 
             AscendC::LocalTensor<WeightT> a1Local = a1Queue.AllocTensor<WeightT>();
             AscendC::LocalTensor<InputT> b1Local = b1Queue.AllocTensor<InputT>();
-            AscendC::LocalTensor<WeightT> a2Local =
-                l0aAllocator.Alloc<AscendC::TPosition::A2, WeightT>(maxAElements);
+            AscendC::LocalTensor<WeightT> a2Local = l0aAllocator.Alloc<AscendC::TPosition::A2, WeightT>(maxAElements);
             AscendC::LocalTensor<InputT> b2Local =
                 l0bAllocator.Alloc<AscendC::TPosition::B2, InputT>(2 * bSlotElements);
             AscendC::LocalTensor<float> cLocal = l0cAllocator.Alloc<AscendC::TPosition::CO1, float>(2 * cHalfElements);
 
             // Reserve slot events through TPipe on AIC only; these events do not exist on AIV.
-            AscendC::TEventID a1Ready[A1_SLOT_COUNT]{}; // GM -> A1 slot i is ready
+            AscendC::TEventID a1Ready[A1_SLOT_COUNT]{};    // GM -> A1 slot i is ready
             AscendC::TEventID a1Reusable[A1_SLOT_COUNT]{}; // A1 slot i can be overwritten
-            AscendC::TEventID b1CopyReady{}; // GM -> B1 copy is ready
-            AscendC::TEventID b1CopyReusable{}; // B1 region can be overwritten
-            AscendC::TEventID aReady[2]{}; // Loads into half i of L0A/L0B are ready
-            AscendC::TEventID aReusable[2]{}; // Half i of L0A/L0B can be reassigned
-            AscendC::TEventID cReady[2]{}; // Result in half i of L0C is ready
-            AscendC::TEventID cReusable[2]{}; // Half i of L0C can be reassigned
-            AscendC::TEventID fixDone{}; // Previous output transfer has reached GM
+            AscendC::TEventID b1CopyReady{};               // GM -> B1 copy is ready
+            AscendC::TEventID b1CopyReusable{};            // B1 region can be overwritten
+            AscendC::TEventID aReady[2]{};                 // Loads into half i of L0A/L0B are ready
+            AscendC::TEventID aReusable[2]{};              // Half i of L0A/L0B can be reassigned
+            AscendC::TEventID cReady[2]{};                 // Result in half i of L0C is ready
+            AscendC::TEventID cReusable[2]{};              // Half i of L0C can be reassigned
+            AscendC::TEventID fixDone{};                   // Previous output transfer has reached GM
             // Each kw matrix has an independent A1 lifetime. Once its final
             // A1 -> L0A read finishes, MTE2 can replace that slot immediately.
             for (uint32_t kw = 0; kw < A1_SLOT_COUNT; ++kw) {
@@ -332,12 +316,9 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             const int64_t diagonalGroupCount = (fusedRows + numDiag - 1) / numDiag;
             const int64_t totalB1Tasks = cinBlockCount * diagonalGroupCount;
             const int64_t packedChannelStride = Din * Hin * Win * CHANNEL_BLOCK;
-            AscendC::DataCopyParams copyBRows{};
-            copyBRows.blockLen = static_cast<uint16_t>(Win);
-            copyBRows.srcStride = 0;
-            copyBRows.dstStride = 0;
-            bool fixPending = false;
+            int64_t prefetchedA1Task = -1;
             int64_t prefetchedB1Task = -1;
+            bool fixPending = false;
 
             if constexpr (sizeof(InputT) == sizeof(float)) {
                 AscendC::SetHF32Mode(true);
@@ -356,10 +337,9 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                     // Flatten (B1 slab, Cout block) so output channels also
                     // contribute independent work. A participating core loads
                     // the slab once and reuses it for all Cout blocks it owns.
-                    const int64_t b1TaskId = cinBlock * diagonalGroupCount + diagonalGroup;
-                    const int64_t flatTaskBase = b1TaskId * coutBlockCount;
-                    const int64_t firstCoutBlock =
-                        (coreIdx + coreCount - flatTaskBase % coreCount) % coreCount;
+                    const int64_t taskId = cinBlock * diagonalGroupCount + diagonalGroup;
+                    const int64_t flatTaskBase = taskId * coutBlockCount;
+                    const int64_t firstCoutBlock = (coreIdx + coreCount - flatTaskBase % coreCount) % coreCount;
                     if (firstCoutBlock >= coutBlockCount) {
                         continue;
                     }
@@ -368,35 +348,34 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                     const int64_t diagHNow = diagHBase + numDiag <= fusedRows ? numDiag : fusedRows - diagHBase;
 
                     if (diagHNow > 0) {
-                        const bool b1WasPrefetched = b1TaskId == prefetchedB1Task;
-                        if (b1WasPrefetched) {
-                            prefetchedB1Task = -1;
+                        bool a1TilePrefetched = taskId == prefetchedA1Task;
+                        if (a1TilePrefetched) {
+                            prefetchedA1Task = -1;
                         }
-
-                        // Advance from this core's final Cout block to its next item in the
-                        // flattened (B1 slab, Cout block) schedule.
-                        const int64_t lastCoutBlock = firstCoutBlock +
-                            (coutBlockCount - 1 - firstCoutBlock) / coreCount * coreCount;
+                        const int64_t lastCoutBlock =
+                            firstCoutBlock + (coutBlockCount - 1 - firstCoutBlock) / coreCount * coreCount;
                         const int64_t nextFlatTask = flatTaskBase + lastCoutBlock + coreCount;
-                        const int64_t nextB1Task = nextFlatTask < totalB1Tasks * coutBlockCount ?
-                                                       nextFlatTask / coutBlockCount : -1;
-
+                        const int64_t nextB1Task =
+                            nextFlatTask < totalB1Tasks * coutBlockCount ? nextFlatTask / coutBlockCount : -1;
+                        const int64_t nextB1CoutBlock = nextB1Task >= 0 ? nextFlatTask % coutBlockCount : 0;
                         int64_t nextB1CinBase = 0;
                         int64_t nextB1CinNow = 0;
                         int64_t nextB1DiagHBase = 0;
                         int64_t nextB1DiagHNow = 0;
                         if (nextB1Task >= 0) {
-                            const int64_t nextB1CinBlock = nextB1Task / diagonalGroupCount;
-                            const int64_t nextB1DiagonalGroup = nextB1Task % diagonalGroupCount;
-                            nextB1CinBase = nextB1CinBlock * cinSize;
+                            nextB1CinBase = nextB1Task / diagonalGroupCount * cinSize;
                             nextB1CinNow = nextB1CinBase + cinSize <= Cin ? cinSize : Cin - nextB1CinBase;
-                            nextB1DiagHBase = nextB1DiagonalGroup * numDiag;
-                            nextB1DiagHNow = nextB1DiagHBase + numDiag <= fusedRows ?
-                                                numDiag : fusedRows - nextB1DiagHBase;
+                            nextB1DiagHBase = nextB1Task % diagonalGroupCount * numDiag;
+                            nextB1DiagHNow =
+                                nextB1DiagHBase + numDiag <= fusedRows ? numDiag : fusedRows - nextB1DiagHBase;
                         }
-                        const bool prefetchNextB1 =
-                            nextB1Task >= 0 && diagHNow == numDiag && nextB1DiagHNow == numDiag &&
-                            nextB1CinNow == cinNow;
+                        const bool b1WasPrefetched = taskId == prefetchedB1Task;
+                        if (b1WasPrefetched) {
+                            prefetchedB1Task = -1;
+                        }
+                        const bool prefetchNextB1 = nextB1Task >= 0 && diagHNow == numDiag &&
+                                                    nextB1DiagHNow == numDiag && nextB1CinNow == cinNow;
+                        const bool prefetchNextA1 = nextB1Task >= 0 && nextB1CinNow == cinNow;
 
                         /**************************************************************************** */
                         // Packed GM -> B1 once for the complete input width.  CATLASS uses the
@@ -407,14 +386,18 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
                             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
 
-                            copyBRows.blockCount = static_cast<uint16_t>(diagHNow);
+                            AscendC::DataCopyParams copyB{};
+                            copyB.blockCount = static_cast<uint16_t>(diagHNow);
+                            copyB.blockLen = static_cast<uint16_t>(Win);
+                            copyB.srcStride = 0;
+                            copyB.dstStride = 0;
 
                             for (uint32_t ci = 0; ci < static_cast<uint32_t>(cinNow); ci += CHANNEL_BLOCK) {
                                 const int64_t srcOffset = ((cinBase + ci) / CHANNEL_BLOCK) * packedChannelStride +
                                                           diagHBase * Win * CHANNEL_BLOCK;
                                 const uint32_t dstOffset =
                                     (ci / CHANNEL_BLOCK) * static_cast<uint32_t>(b1ChannelStride) * CHANNEL_BLOCK;
-                                AscendC::DataCopy(b1Local[dstOffset], inputPackedGm[srcOffset], copyBRows);
+                                AscendC::DataCopy(b1Local[dstOffset], inputPackedGm[srcOffset], copyB);
                             }
 
                             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
@@ -424,14 +407,22 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
 
                         bool tilePrefetched = false;
                         bool b1CopyInFlight = false;
-                        uint32_t b1PrefetchedRows = 0;
+                        uint32_t b1PrefetchedDiags = 0;
                         const int64_t diagonalEnd = diagHBase + diagHNow;
+                        const int64_t dominantDiagonalBegin = diagHBase / Hin;
+                        const int64_t dominantDiagonalEnd = (diagonalEnd - 1) / Hin;
+                        AscendC::DataCopyParams copyBRow{};
+                        copyBRow.blockCount = 1;
+                        copyBRow.blockLen = static_cast<uint16_t>(Win);
+                        copyBRow.srcStride = 0;
+                        copyBRow.dstStride = 0;
 
-                        // This loop defines M dimension in L0A x L0B.
-                        for (int64_t coutBlock = firstCoutBlock; coutBlock < coutBlockCount;
-                             coutBlock += coreCount) {
+                        // This loop defines M in L0A x L0B. Keeping kd/kh outside
+                        // the input-depth sections lets the same three A1 matrices
+                        // serve both sides of a D boundary contained in this B1 slab.
+                        for (int64_t coutBlock = firstCoutBlock; coutBlock < coutBlockCount; coutBlock += coreCount) {
                             const int64_t coutBase = coutBlock * coutSize;
-                            const int64_t coutNow = (coutBase + coutSize <= Cout) ? coutSize : (Cout - coutBase);
+                            const int64_t coutNow = coutBase + coutSize <= Cout ? coutSize : Cout - coutBase;
                             const uint16_t M = static_cast<uint16_t>(coutNow);
                             const uint16_t K = static_cast<uint16_t>(cinNow);
                             const uint32_t mBlocks = M >> 4;
@@ -444,117 +435,215 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                             AscendC::LoadData2DParams loadB{};
                             loadB.startIndex = 0;
                             loadB.repeatTimes = static_cast<uint8_t>(bKBlocks);
-                            loadB.srcStride =
-                                static_cast<uint16_t>(b1ChannelStride >> 4);
+                            loadB.srcStride = static_cast<uint16_t>(b1ChannelStride >> 4);
                             loadB.sid = 0;
-                            loadB.dstGap = 0; // Set from the current flattened tile's N-fractal count.
+                            loadB.dstGap = 0;
                             loadB.ifTranspose = false;
                             loadB.addrMode = 0;
 
-                            for (int64_t dominantDiagonal = diagHBase / Hin;
-                                 dominantDiagonal <= (diagonalEnd - 1) / Hin; ++dominantDiagonal) {
-                                const int64_t inputRowBegin =
-                                    diagHBase > dominantDiagonal * Hin ? diagHBase - dominantDiagonal * Hin : 0;
-                                const int64_t inputRowEnd = diagonalEnd < (dominantDiagonal + 1) * Hin ?
-                                                                diagonalEnd - dominantDiagonal * Hin :
-                                                                Hin;
-                                const int64_t kdBegin = dominantDiagonal < Kd ? dominantDiagonal : Kd - 1;
-                                const int64_t kdEnd = dominantDiagonal - Dout + 1 > 0 ? dominantDiagonal - Dout + 1 : 0;
-                                const int64_t khBegin = inputRowBegin - Hout + 1 > 0 ? inputRowBegin - Hout + 1 : 0;
-                                const int64_t khEnd = inputRowEnd < Kh ? inputRowEnd - 1 : Kh - 1;
-
-                                for (int64_t kd = kdBegin; kd >= kdEnd; --kd) {
-                                    for (int64_t kh = khBegin; kh <= khEnd; ++kh) {
-                                        const int64_t depth = dominantDiagonal - kd;
-
-                                        // Fuse Hout and Wout exactly as in the simulator and
-                                        // consume at most 128 consecutive output positions.
+                            for (int64_t kd = 0; kd < Kd; ++kd) {
+                                for (int64_t kh = 0; kh < Kh; ++kh) {
+                                    int64_t firstDominantDiagonal = -1;
+                                    int64_t firstRowBegin = 0;
+                                    int64_t firstRowEnd = 0;
+                                    for (int64_t d = dominantDiagonalBegin; d <= dominantDiagonalEnd; ++d) {
+                                        const int64_t depth = d - kd;
+                                        if (depth < 0 || depth >= Dout) {
+                                            continue;
+                                        }
+                                        const int64_t inputRowBegin = diagHBase > d * Hin ? diagHBase - d * Hin : 0;
+                                        const int64_t inputRowEnd =
+                                            diagonalEnd < (d + 1) * Hin ? diagonalEnd - d * Hin : Hin;
                                         const int64_t rowBegin = inputRowBegin - kh > 0 ? inputRowBegin - kh : 0;
                                         const int64_t rowEnd = inputRowEnd - kh < Hout ? inputRowEnd - kh : Hout;
+                                        if (rowBegin < rowEnd) {
+                                            firstDominantDiagonal = d;
+                                            firstRowBegin = rowBegin;
+                                            firstRowEnd = rowEnd;
+                                            break;
+                                        }
+                                    }
+                                    if (firstDominantDiagonal < 0) {
+                                        continue;
+                                    }
+
+                                    // Find the next non-empty (cout, kd, kh) A tile. This
+                                    // preserves the old slot-by-slot A1/L0 prefetch without
+                                    // reloading A when only the input depth section changes.
+                                    bool hasNextATile = false;
+                                    int64_t nextCoutBlock = 0;
+                                    int64_t nextKd = 0;
+                                    int64_t nextKh = 0;
+                                    int64_t nextDominantDiagonal = 0;
+                                    int64_t nextRowBegin = 0;
+                                    int64_t nextRowEnd = 0;
+                                    for (int64_t cb = coutBlock; cb < coutBlockCount && !hasNextATile;
+                                         cb += coreCount) {
+                                        const int64_t kdStart = cb == coutBlock ? kd : 0;
+                                        for (int64_t kdCandidate = kdStart; kdCandidate < Kd && !hasNextATile;
+                                             ++kdCandidate) {
+                                            const int64_t khStart = cb == coutBlock && kdCandidate == kd ? kh + 1 : 0;
+                                            for (int64_t khCandidate = khStart; khCandidate < Kh && !hasNextATile;
+                                                 ++khCandidate) {
+                                                for (int64_t d = dominantDiagonalBegin; d <= dominantDiagonalEnd; ++d) {
+                                                    const int64_t depth = d - kdCandidate;
+                                                    if (depth < 0 || depth >= Dout) {
+                                                        continue;
+                                                    }
+                                                    const int64_t inputRowBegin =
+                                                        diagHBase > d * Hin ? diagHBase - d * Hin : 0;
+                                                    const int64_t inputRowEnd =
+                                                        diagonalEnd < (d + 1) * Hin ? diagonalEnd - d * Hin : Hin;
+                                                    const int64_t rowBegin = inputRowBegin - khCandidate > 0 ?
+                                                                                 inputRowBegin - khCandidate :
+                                                                                 0;
+                                                    const int64_t rowEnd = inputRowEnd - khCandidate < Hout ?
+                                                                               inputRowEnd - khCandidate :
+                                                                               Hout;
+                                                    if (rowBegin < rowEnd) {
+                                                        hasNextATile = true;
+                                                        nextCoutBlock = cb;
+                                                        nextKd = kdCandidate;
+                                                        nextKh = khCandidate;
+                                                        nextDominantDiagonal = d;
+                                                        nextRowBegin = rowBegin;
+                                                        nextRowEnd = rowEnd;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (!hasNextATile && prefetchNextA1) {
+                                        nextCoutBlock = nextB1CoutBlock;
+                                        const int64_t nextDiagonalEnd = nextB1DiagHBase + nextB1DiagHNow;
+                                        const int64_t nextDominantBegin = nextB1DiagHBase / Hin;
+                                        const int64_t nextDominantEnd = (nextDiagonalEnd - 1) / Hin;
+                                        bool nextTaskTileFound = false;
+                                        for (int64_t kdCandidate = 0; kdCandidate < Kd && !nextTaskTileFound;
+                                             ++kdCandidate) {
+                                            for (int64_t khCandidate = 0; khCandidate < Kh && !nextTaskTileFound;
+                                                 ++khCandidate) {
+                                                for (int64_t d = nextDominantBegin; d <= nextDominantEnd; ++d) {
+                                                    const int64_t depth = d - kdCandidate;
+                                                    if (depth < 0 || depth >= Dout) {
+                                                        continue;
+                                                    }
+                                                    const int64_t inputRowBegin =
+                                                        nextB1DiagHBase > d * Hin ? nextB1DiagHBase - d * Hin : 0;
+                                                    const int64_t inputRowEnd = nextDiagonalEnd < (d + 1) * Hin ?
+                                                                                    nextDiagonalEnd - d * Hin :
+                                                                                    Hin;
+                                                    const int64_t rowBegin = inputRowBegin - khCandidate > 0 ?
+                                                                                 inputRowBegin - khCandidate :
+                                                                                 0;
+                                                    const int64_t rowEnd = inputRowEnd - khCandidate < Hout ?
+                                                                               inputRowEnd - khCandidate :
+                                                                               Hout;
+                                                    if (rowBegin < rowEnd) {
+                                                        nextKd = kdCandidate;
+                                                        nextKh = khCandidate;
+                                                        nextTaskTileFound = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    const int64_t nextCoutBase = nextCoutBlock * coutSize;
+                                    const uint16_t nextM = static_cast<uint16_t>(
+                                        nextCoutBase + coutSize <= Cout ? coutSize : Cout - nextCoutBase);
+
+                                    const bool currentTilePrefetched = tilePrefetched;
+                                    if (!currentTilePrefetched && !a1TilePrefetched) {
+                                        for (uint32_t kw = 0; kw < A1_SLOT_COUNT; ++kw) {
+                                            const int64_t tapBase = kd * (Kh * Kw) + kh * Kw + kw;
+                                            const int64_t weightOffset =
+                                                tapBase * (Cout * Cin) + coutBase * Cin + cinBase;
+                                            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(a1Reusable[kw]);
+                                            AscendC::DataCopy(
+                                                a1Local[kw * A1_SLOT_ELEMENTS], weightsTransposedGm[weightOffset],
+                                                AscendC::Nd2NzParams{1, M, K, 0, static_cast<uint16_t>(Cin), M, 1, 0});
+                                            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(a1Ready[kw]);
+                                        }
+                                    }
+                                    a1TilePrefetched = false;
+                                    tilePrefetched = false;
+
+                                    if (!currentTilePrefetched) {
+                                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(a1Ready[0]);
+                                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(aReusable[0]);
+                                        for (uint32_t mi = 0; mi < mBlocks; ++mi) {
+                                            AscendC::LoadData(
+                                                a2Local[mi * BLOCK_ROWS * halfK], a1Local[mi * BLOCK_ELEMENTS], loadA);
+                                        }
+                                        const uint32_t firstSpatialBegin = static_cast<uint32_t>(firstRowBegin * Wout);
+                                        const uint32_t firstSpatialEnd = static_cast<uint32_t>(firstRowEnd * Wout);
+                                        const uint16_t firstN = static_cast<uint16_t>(
+                                            firstSpatialEnd - firstSpatialBegin < OUTPUT_TILE_SIZE ?
+                                                firstSpatialEnd - firstSpatialBegin :
+                                                OUTPUT_TILE_SIZE);
+                                        LoadFusedHoutWoutTile(
+                                            b2Local, b1Local, loadB, 0, bKBlocks,
+                                            static_cast<uint32_t>(b1ChannelStride), static_cast<uint32_t>(Win),
+                                            static_cast<uint32_t>(Wout), static_cast<uint32_t>(firstDominantDiagonal),
+                                            static_cast<uint32_t>(Hin), static_cast<uint32_t>(kh),
+                                            static_cast<uint32_t>(diagHBase), 0, firstSpatialBegin, firstN);
+                                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(aReady[0]);
+                                    }
+
+                                    for (int64_t dominantDiagonal = firstDominantDiagonal;
+                                         dominantDiagonal <= dominantDiagonalEnd; ++dominantDiagonal) {
+                                        const int64_t depth = dominantDiagonal - kd;
+                                        if (depth < 0 || depth >= Dout) {
+                                            continue;
+                                        }
+                                        const int64_t inputRowBegin =
+                                            diagHBase > dominantDiagonal * Hin ? diagHBase - dominantDiagonal * Hin : 0;
+                                        const int64_t inputRowEnd = diagonalEnd < (dominantDiagonal + 1) * Hin ?
+                                                                        diagonalEnd - dominantDiagonal * Hin :
+                                                                        Hin;
+                                        const int64_t rowBegin = inputRowBegin - kh > 0 ? inputRowBegin - kh : 0;
+                                        const int64_t rowEnd = inputRowEnd - kh < Hout ? inputRowEnd - kh : Hout;
+                                        if (rowBegin >= rowEnd) {
+                                            continue;
+                                        }
                                         const uint32_t spatialBegin = static_cast<uint32_t>(rowBegin * Wout);
                                         const uint32_t spatialEnd = static_cast<uint32_t>(rowEnd * Wout);
                                         const uint32_t outputTileCount =
                                             (spatialEnd - spatialBegin + OUTPUT_TILE_SIZE - 1) / OUTPUT_TILE_SIZE;
-                                        int64_t nextCoutBlock = coutBlock;
-                                        int64_t nextDominantDiagonal = dominantDiagonal;
-                                        int64_t nextKh = kh;
-                                        int64_t nextKd = kd;
-                                        bool hasNextATile = true;
-                                        if (kh < khEnd) {
-                                            ++nextKh;
-                                        } else if (kd > kdEnd) {
-                                            --nextKd;
-                                            nextKh = khBegin;
-                                        } else if (dominantDiagonal < (diagonalEnd - 1) / Hin) {
-                                            ++nextDominantDiagonal;
-                                            nextKd = nextDominantDiagonal < Kd ? nextDominantDiagonal : Kd - 1;
+
+                                        bool hasNextSection = false;
+                                        int64_t nextSectionDiagonal = 0;
+                                        int64_t nextSectionRowBegin = 0;
+                                        int64_t nextSectionRowEnd = 0;
+                                        for (int64_t d = dominantDiagonal + 1; d <= dominantDiagonalEnd; ++d) {
+                                            const int64_t nextDepth = d - kd;
+                                            if (nextDepth < 0 || nextDepth >= Dout) {
+                                                continue;
+                                            }
                                             const int64_t nextInputRowBegin =
-                                                diagHBase > nextDominantDiagonal * Hin ?
-                                                    diagHBase - nextDominantDiagonal * Hin :
-                                                    0;
-                                            nextKh =
-                                                nextInputRowBegin - Hout + 1 > 0 ? nextInputRowBegin - Hout + 1 : 0;
-                                        } else if (coutBlock + coreCount < coutBlockCount) {
-                                            nextCoutBlock += coreCount;
-                                            nextDominantDiagonal = diagHBase / Hin;
-                                            nextKd = nextDominantDiagonal < Kd ? nextDominantDiagonal : Kd - 1;
-                                            const int64_t nextInputRowBegin = diagHBase - nextDominantDiagonal * Hin;
-                                            nextKh =
-                                                nextInputRowBegin - Hout + 1 > 0 ? nextInputRowBegin - Hout + 1 : 0;
-                                        } else {
-                                            hasNextATile = false;
-                                        }
-                                        const int64_t nextCoutBase = nextCoutBlock * coutSize;
-                                        const uint16_t nextM = static_cast<uint16_t>(
-                                            nextCoutBase + coutSize <= Cout ? coutSize : Cout - nextCoutBase);
-
-                                        // The first tile fills all slots here. Later tiles were
-                                        // prefetched slot-by-slot at the tail of the preceding tile.
-                                        const bool currentTilePrefetched = tilePrefetched;
-                                        if (!currentTilePrefetched) {
-                                            for (uint32_t kw = 0; kw < A1_SLOT_COUNT; ++kw) {
-                                                const int64_t tapBase = kd * (Kh * Kw) + kh * Kw + kw;
-                                                const int64_t weightOffset =
-                                                    tapBase * (Cout * Cin) + coutBase * Cin + cinBase;
-                                                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(a1Reusable[kw]);
-                                                AscendC::DataCopy(
-                                                    a1Local[kw * A1_SLOT_ELEMENTS], weightsTransposedGm[weightOffset],
-                                                    AscendC::Nd2NzParams{
-                                                        1, M, K, 0, static_cast<uint16_t>(Cin), M, 1, 0});
-                                                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(a1Ready[kw]);
+                                                diagHBase > d * Hin ? diagHBase - d * Hin : 0;
+                                            const int64_t nextInputRowEnd =
+                                                diagonalEnd < (d + 1) * Hin ? diagonalEnd - d * Hin : Hin;
+                                            const int64_t candidateRowBegin =
+                                                nextInputRowBegin - kh > 0 ? nextInputRowBegin - kh : 0;
+                                            const int64_t candidateRowEnd =
+                                                nextInputRowEnd - kh < Hout ? nextInputRowEnd - kh : Hout;
+                                            if (candidateRowBegin < candidateRowEnd) {
+                                                hasNextSection = true;
+                                                nextSectionDiagonal = d;
+                                                nextSectionRowBegin = candidateRowBegin;
+                                                nextSectionRowEnd = candidateRowEnd;
+                                                break;
                                             }
-                                        }
-                                        tilePrefetched = false;
-
-                                        // The preceding tile normally primes K-half 0 for
-                                        // (rowBegin, kw=0) during its final MMAD.
-                                        if (!currentTilePrefetched) {
-                                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(a1Ready[0]);
-                                            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(aReusable[0]);
-                                            for (uint32_t mi = 0; mi < mBlocks; ++mi) {
-                                                AscendC::LoadData(
-                                                    a2Local[mi * BLOCK_ROWS * halfK], a1Local[mi * BLOCK_ELEMENTS],
-                                                    loadA);
-                                            }
-                                            const uint16_t firstN = static_cast<uint16_t>(
-                                                spatialEnd - spatialBegin < OUTPUT_TILE_SIZE ?
-                                                    spatialEnd - spatialBegin : OUTPUT_TILE_SIZE);
-                                            LoadFusedHoutWoutTile(
-                                                b2Local, b1Local, loadB, 0, bKBlocks,
-                                                static_cast<uint32_t>(b1ChannelStride),
-                                                static_cast<uint32_t>(Win), static_cast<uint32_t>(Wout),
-                                                static_cast<uint32_t>(dominantDiagonal), static_cast<uint32_t>(Hin),
-                                                static_cast<uint32_t>(kh), static_cast<uint32_t>(diagHBase), 0,
-                                                spatialBegin, firstN);
-                                            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(aReady[0]);
                                         }
 
                                         for (uint32_t outputTile = 0; outputTile < outputTileCount; ++outputTile) {
-                                            const uint32_t tileBegin =
-                                                spatialBegin + outputTile * OUTPUT_TILE_SIZE;
+                                            const uint32_t tileBegin = spatialBegin + outputTile * OUTPUT_TILE_SIZE;
                                             const uint16_t N = static_cast<uint16_t>(
-                                                spatialEnd - tileBegin < OUTPUT_TILE_SIZE ?
-                                                    spatialEnd - tileBegin : OUTPUT_TILE_SIZE);
+                                                spatialEnd - tileBegin < OUTPUT_TILE_SIZE ? spatialEnd - tileBegin :
+                                                                                            OUTPUT_TILE_SIZE);
                                             AscendC::MmadParams mm{};
                                             mm.m = M;
                                             mm.n = N;
@@ -582,29 +671,46 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                                     }
                                                     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(aReusable[kPart]);
 
-                                                    // Prefetch the next item in output-tile order:
-                                                    // (tile, kw, K0), (tile, kw, K1), then kw+1.
-                                                    const bool isLastStep = outputTile + 1 == outputTileCount &&
-                                                        kw + 1 == A1_SLOT_COUNT && kPart == 1;
+                                                    // Prefetch in (D section, output tile, kw, K-half)
+                                                    // order. The transition to the next D section keeps
+                                                    // the current A1 matrices resident.
+                                                    const bool hasNextWorkItem =
+                                                        outputTile + 1 < outputTileCount || hasNextSection;
+                                                    const bool isLastStep =
+                                                        !hasNextWorkItem && kw + 1 == A1_SLOT_COUNT && kPart == 1;
                                                     if (!isLastStep) {
                                                         const uint32_t nextPart = kPart ^ 1u;
                                                         uint32_t nextKw = kw;
                                                         uint32_t nextOutputTile = outputTile;
+                                                        int64_t nextWorkDominantDiagonal = dominantDiagonal;
+                                                        uint32_t nextWorkSpatialBegin = spatialBegin;
+                                                        uint32_t nextWorkSpatialEnd = spatialEnd;
                                                         if (kPart == 1) {
                                                             ++nextKw;
                                                             if (nextKw == A1_SLOT_COUNT) {
                                                                 nextKw = 0;
-                                                                ++nextOutputTile;
+                                                                if (outputTile + 1 < outputTileCount) {
+                                                                    ++nextOutputTile;
+                                                                } else {
+                                                                    nextOutputTile = 0;
+                                                                    nextWorkDominantDiagonal = nextSectionDiagonal;
+                                                                    nextWorkSpatialBegin = static_cast<uint32_t>(
+                                                                        nextSectionRowBegin * Wout);
+                                                                    nextWorkSpatialEnd =
+                                                                        static_cast<uint32_t>(nextSectionRowEnd * Wout);
+                                                                }
                                                             }
                                                         }
 
                                                         const uint32_t nextTileBegin =
-                                                            spatialBegin + nextOutputTile * OUTPUT_TILE_SIZE;
+                                                            nextWorkSpatialBegin + nextOutputTile * OUTPUT_TILE_SIZE;
                                                         const uint16_t nextN = static_cast<uint16_t>(
-                                                            spatialEnd - nextTileBegin < OUTPUT_TILE_SIZE ?
-                                                                spatialEnd - nextTileBegin : OUTPUT_TILE_SIZE);
+                                                            nextWorkSpatialEnd - nextTileBegin < OUTPUT_TILE_SIZE ?
+                                                                nextWorkSpatialEnd - nextTileBegin :
+                                                                OUTPUT_TILE_SIZE);
 
-                                                        if (nextOutputTile == 0 && nextPart == 0) {
+                                                        if (nextWorkDominantDiagonal == firstDominantDiagonal &&
+                                                            nextOutputTile == 0 && nextPart == 0) {
                                                             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(
                                                                 a1Ready[nextKw]);
                                                         }
@@ -619,93 +725,89 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                                         }
 
                                                         LoadFusedHoutWoutTile(
-                                                            b2Local[nextPart * bSlotElements], b1Local, loadB,
-                                                            nextPart, bKBlocks,
-                                                            static_cast<uint32_t>(b1ChannelStride),
+                                                            b2Local[nextPart * bSlotElements], b1Local, loadB, nextPart,
+                                                            bKBlocks, static_cast<uint32_t>(b1ChannelStride),
                                                             static_cast<uint32_t>(Win), static_cast<uint32_t>(Wout),
-                                                            static_cast<uint32_t>(dominantDiagonal),
+                                                            static_cast<uint32_t>(nextWorkDominantDiagonal),
                                                             static_cast<uint32_t>(Hin), static_cast<uint32_t>(kh),
-                                                            static_cast<uint32_t>(diagHBase), nextKw,
-                                                            nextTileBegin, nextN);
+                                                            static_cast<uint32_t>(diagHBase), nextKw, nextTileBegin,
+                                                            nextN);
                                                         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(aReady[nextPart]);
 
-                                                        // On the final local B1 sweep, replace every complete
-                                                        // input row whose last B1 -> L0B read was issued above.
-                                                        // A flattened N tile can finish several rows at once.
+                                                        // Under cout -> kd -> kh -> D-section order, an input
+                                                        // row's final read is at its largest valid kd and kh.
+                                                        // Replace it immediately with the same physical row of
+                                                        // this core's next full B1 slab.
                                                         if (prefetchNextB1 && coutBlock == lastCoutBlock &&
-                                                            kd == kdEnd && nextKw + 1 == A1_SLOT_COUNT &&
-                                                            nextPart == 1) {
+                                                            nextKw + 1 == A1_SLOT_COUNT && nextPart == 1) {
+                                                            uint32_t cursor = nextTileBegin;
                                                             const uint32_t nextTileEnd = nextTileBegin + nextN;
-                                                            const uint32_t completedRowBegin =
-                                                                nextTileBegin / static_cast<uint32_t>(Wout);
-                                                            const uint32_t completedRowEnd =
-                                                                nextTileEnd / static_cast<uint32_t>(Wout);
-
-                                                            uint32_t firstDeadOutputRow = 0;
-                                                            uint32_t deadRowCount = 0;
-                                                            if (kh == khEnd) {
-                                                                firstDeadOutputRow = completedRowBegin;
-                                                                deadRowCount = completedRowEnd - completedRowBegin;
-                                                            } else if (completedRowBegin == 0 && completedRowEnd > 0) {
-                                                                // Before khEnd, only input row kh reaches its final
-                                                                // use, through output row zero.
-                                                                firstDeadOutputRow = 0;
-                                                                deadRowCount = 1;
-                                                            }
-
-                                                            const int64_t firstDeadRow = dominantDiagonal * Hin +
-                                                                firstDeadOutputRow + kh - diagHBase;
-                                                            if (deadRowCount > 0 && firstDeadRow >= 0 &&
-                                                                firstDeadRow + deadRowCount <= diagHNow) {
-                                                                if (b1CopyInFlight) {
-                                                                    AscendC::WaitFlag<
-                                                                        AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
-                                                                }
-                                                                AscendC::SetFlag<
-                                                                    AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
-                                                                AscendC::WaitFlag<
-                                                                    AscendC::HardEvent::MTE1_MTE2>(b1CopyReusable);
-
-                                                                copyBRows.blockCount =
-                                                                    static_cast<uint16_t>(deadRowCount);
-                                                                for (uint32_t ci = 0;
-                                                                     ci < static_cast<uint32_t>(nextB1CinNow);
-                                                                     ci += CHANNEL_BLOCK) {
-                                                                    const int64_t srcOffset =
-                                                                        ((nextB1CinBase + ci) / CHANNEL_BLOCK) *
-                                                                            packedChannelStride +
-                                                                        (nextB1DiagHBase + firstDeadRow) *
-                                                                            Win * CHANNEL_BLOCK;
-                                                                    const uint32_t dstOffset =
-                                                                        (ci / CHANNEL_BLOCK) *
-                                                                            static_cast<uint32_t>(b1ChannelStride) *
-                                                                            CHANNEL_BLOCK +
-                                                                        static_cast<uint32_t>(firstDeadRow) *
-                                                                            static_cast<uint32_t>(Win) *
+                                                            while (cursor < nextTileEnd) {
+                                                                const uint32_t outputRow = cursor / Wout;
+                                                                const uint32_t fragmentEnd =
+                                                                    nextTileEnd < (outputRow + 1) * Wout ?
+                                                                        nextTileEnd :
+                                                                        (outputRow + 1) * Wout;
+                                                                const int64_t inputRow = outputRow + kh;
+                                                                const int64_t lastKd = nextWorkDominantDiagonal < Kd ?
+                                                                                           nextWorkDominantDiagonal :
+                                                                                           Kd - 1;
+                                                                const int64_t lastKh =
+                                                                    inputRow < Kh ? inputRow : Kh - 1;
+                                                                if (kd == lastKd && kh == lastKh &&
+                                                                    fragmentEnd == (outputRow + 1) * Wout) {
+                                                                    if (b1CopyInFlight) {
+                                                                        AscendC::WaitFlag<
+                                                                            AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
+                                                                    }
+                                                                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(
+                                                                        b1CopyReusable);
+                                                                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(
+                                                                        b1CopyReusable);
+                                                                    const uint32_t localDiagonal =
+                                                                        static_cast<uint32_t>(
+                                                                            nextWorkDominantDiagonal * Hin + inputRow -
+                                                                            diagHBase);
+                                                                    for (uint32_t ci = 0;
+                                                                         ci < static_cast<uint32_t>(nextB1CinNow);
+                                                                         ci += CHANNEL_BLOCK) {
+                                                                        const int64_t srcOffset =
+                                                                            ((nextB1CinBase + ci) / CHANNEL_BLOCK) *
+                                                                                packedChannelStride +
+                                                                            (nextB1DiagHBase + localDiagonal) * Win *
+                                                                                CHANNEL_BLOCK;
+                                                                        const uint32_t dstOffset =
+                                                                            ((ci / CHANNEL_BLOCK) *
+                                                                                 static_cast<uint32_t>(
+                                                                                     b1ChannelStride) +
+                                                                             localDiagonal *
+                                                                                 static_cast<uint32_t>(Win)) *
                                                                             CHANNEL_BLOCK;
-                                                                    AscendC::DataCopy(
-                                                                        b1Local[dstOffset], inputPackedGm[srcOffset],
-                                                                        copyBRows);
+                                                                        AscendC::DataCopy(
+                                                                            b1Local[dstOffset],
+                                                                            inputPackedGm[srcOffset], copyBRow);
+                                                                    }
+                                                                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(
+                                                                        b1CopyReady);
+                                                                    b1CopyInFlight = true;
+                                                                    ++b1PrefetchedDiags;
                                                                 }
-                                                                AscendC::SetFlag<
-                                                                    AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
-                                                                b1CopyInFlight = true;
-                                                                b1PrefetchedRows += deadRowCount;
+                                                                cursor = fragmentEnd;
                                                             }
                                                         }
 
                                                         // The final read of one kw slot happens while K-half 0
                                                         // computes. Replace that slot immediately; its K-half 1
                                                         // MMAD will consume the copy already resident in L0A.
-                                                        if (nextOutputTile + 1 == outputTileCount && nextPart == 1) {
+                                                        if (!hasNextWorkItem && nextPart == 1) {
                                                             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(
                                                                 a1Reusable[nextKw]);
-                                                            if (hasNextATile) {
+                                                            if (hasNextATile || prefetchNextA1) {
                                                                 const int64_t nextTapBase =
                                                                     nextKd * (Kh * Kw) + nextKh * Kw + nextKw;
                                                                 const int64_t nextWeightOffset =
-                                                                    nextTapBase * (Cout * Cin) +
-                                                                    nextCoutBase * Cin + cinBase;
+                                                                    nextTapBase * (Cout * Cin) + nextCoutBase * Cin +
+                                                                    (hasNextATile ? cinBase : nextB1CinBase);
                                                                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(
                                                                     a1Reusable[nextKw]);
                                                                 AscendC::DataCopy(
@@ -731,34 +833,22 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                                                 a2Local[mi * BLOCK_ROWS * halfK],
                                                                 a1Local[mi * BLOCK_ELEMENTS], nextLoadA);
                                                         }
-                                                        const int64_t nextInputRowBegin =
-                                                            diagHBase > nextDominantDiagonal * Hin ?
-                                                                diagHBase - nextDominantDiagonal * Hin :
-                                                                0;
-                                                        const int64_t nextRowBegin = nextInputRowBegin - nextKh > 0 ?
-                                                                                         nextInputRowBegin - nextKh :
-                                                                                         0;
-                                                        const int64_t nextInputRowEnd =
-                                                            diagonalEnd < (nextDominantDiagonal + 1) * Hin ?
-                                                                diagonalEnd - nextDominantDiagonal * Hin : Hin;
-                                                        const int64_t nextRowEnd =
-                                                            nextInputRowEnd - nextKh < Hout ?
-                                                                nextInputRowEnd - nextKh : Hout;
                                                         const uint32_t nextSpatialBegin =
                                                             static_cast<uint32_t>(nextRowBegin * Wout);
                                                         const uint32_t nextSpatialEnd =
                                                             static_cast<uint32_t>(nextRowEnd * Wout);
                                                         const uint16_t nextN = static_cast<uint16_t>(
                                                             nextSpatialEnd - nextSpatialBegin < OUTPUT_TILE_SIZE ?
-                                                                nextSpatialEnd - nextSpatialBegin : OUTPUT_TILE_SIZE);
+                                                                nextSpatialEnd - nextSpatialBegin :
+                                                                OUTPUT_TILE_SIZE);
                                                         LoadFusedHoutWoutTile(
                                                             b2Local, b1Local, loadB, 0, bKBlocks,
                                                             static_cast<uint32_t>(b1ChannelStride),
                                                             static_cast<uint32_t>(Win), static_cast<uint32_t>(Wout),
                                                             static_cast<uint32_t>(nextDominantDiagonal),
                                                             static_cast<uint32_t>(Hin), static_cast<uint32_t>(nextKh),
-                                                            static_cast<uint32_t>(diagHBase), 0,
-                                                            nextSpatialBegin, nextN);
+                                                            static_cast<uint32_t>(diagHBase), 0, nextSpatialBegin,
+                                                            nextN);
                                                         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(aReady[0]);
                                                         tilePrefetched = true;
                                                     }
@@ -802,9 +892,11 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                         if (b1CopyInFlight) {
                             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(b1CopyReady);
                         }
-                        if (b1PrefetchedRows == static_cast<uint32_t>(nextB1DiagHNow) &&
-                            b1PrefetchedRows != 0) {
+                        if (b1PrefetchedDiags == static_cast<uint32_t>(nextB1DiagHNow) && b1PrefetchedDiags != 0) {
                             prefetchedB1Task = nextB1Task;
+                        }
+                        if (prefetchNextA1) {
+                            prefetchedA1Task = nextB1Task;
                         }
                     }
                 }

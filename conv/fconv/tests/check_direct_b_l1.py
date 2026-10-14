@@ -1,8 +1,8 @@
 """Host model for mode 3's packed-GM -> B1 -> L0B path.
 
-This is not an NPU test. It verifies the exact C0=8 address mapping, full-Win
-B1 residency, arbitrary kw offsets, both K halves, and the logical B[K, N]
-matrix consumed by MMAD.
+This is not an NPU test. It verifies the packed C0 address mapping, full-Win
+B1 residency, arbitrary kw offsets, both K halves, cross-depth A reuse, rolling
+B1 row replacement, and the logical B[K, N] matrix consumed by MMAD.
 
 Run: python3 conv/fconv/tests/check_direct_b_l1.py
 """
@@ -18,23 +18,26 @@ compact = "".join(source.split())
 # Keep the model tied to the implementation and to the CATLASS nZ -> nZ path.
 for expression in (
     "constexpruint32_tA1_SLOT_COUNT=3;",
-    "constexpruint32_tA1_SLOT_ELEMENTS=128*128;",
-    "A1_SLOT_COUNT*A1_SLOT_ELEMENTS*sizeof(float)",
-    "constuint32_tmaxBElements=static_cast<uint32_t>(cinSize*numDiag*Win);",
+    "constexpruint32_tA1_SLOT_ELEMENTS=128*CIN_TILE_SIZE;",
+    "A1_SLOT_COUNT*A1_SLOT_ELEMENTS*sizeof(WeightT)",
+    "constuint32_tmaxBElements=static_cast<uint32_t>(cinSize*b1ChannelStride);",
     "copyB.blockLen=static_cast<uint16_t>(Win);",
     "AscendC::LoadData2DParamsloadB{};",
-    "loadB.srcStride=1;",
+    "loadB.srcStride=static_cast<uint16_t>(b1ChannelStride>>4);",
     "loadB.dstGap=0;",
     "loadB.ifTranspose=false;",
-    "constuint32_tbKBlocks=halfK/BLOCK_COLS;",
-    "constuint32_tdstOffset=ki*BLOCK_COLS*N;",
+    "constuint32_tbKBlocks=halfK/CHANNEL_BLOCK;",
+    "constuint32_tsrcOffset=(kPart*bKBlocks*b1ChannelStride+diagonal*win+fragmentWidthOffset+kw)*BLOCK_COLS;",
     "mm.cmatrixInitVal=kw==0&&kPart==0;",
     "constint64_tfusedRows=Din*Hin;",
     "constint64_tdiagonalGroupCount=(fusedRows+numDiag-1)/numDiag;",
     "constint64_ttotalB1Tasks=cinBlockCount*diagonalGroupCount;",
-    "constint64_tnextB1Task=taskId+coreCount;",
-    "constboolprefetchNextB1=nextB1Task<totalB1Tasks&&diagHNow==numDiag&&nextB1DiagHNow==numDiag&&nextB1CinNow==cinNow;",
-    "constint64_tlastKhForDiagonal=diagonalH<khEnd?diagonalH:khEnd;",
+    "constint64_tnextFlatTask=flatTaskBase+lastCoutBlock+coreCount;",
+    "constint64_tnextB1Task=nextFlatTask<totalB1Tasks*coutBlockCount?nextFlatTask/coutBlockCount:-1;",
+    "constint64_tnextB1CoutBlock=nextB1Task>=0?nextFlatTask%coutBlockCount:0;",
+    "constboolprefetchNextB1=nextB1Task>=0&&diagHNow==numDiag&&nextB1DiagHNow==numDiag&&nextB1CinNow==cinNow;",
+    "constint64_tlastKd=nextWorkDominantDiagonal<Kd?nextWorkDominantDiagonal:Kd-1;",
+    "constint64_tlastKh=inputRow<Kh?inputRow:Kh-1;",
     "b1PrefetchedDiags==static_cast<uint32_t>(nextB1DiagHNow)",
     "b1CopyReady=pipe.AllocEventID<AscendC::HardEvent::MTE2_MTE1>();",
     "b1CopyReusable=pipe.AllocEventID<AscendC::HardEvent::MTE1_MTE2>();",
@@ -44,31 +47,31 @@ for expression in (
     assert expression in compact, expression
 
 assert "LoadDataWithTranspose" not in source
-assert "[N, C / 8, D, H, W, 8]" in packer
+assert "[N, C / C0, D, H, W, C0]" in packer
 assert "CHANNELS_PER_TILE = 16" in packer
 assert "copy.blockCount = CHANNELS_PER_TILE" in packer
 assert "AscendC::Duplicate" not in packer
-assert "transpose.dstRepStride = transpose.repeatTimes == 1 ? 0 : 8;" in packer
-assert "(i % 2u) * tile.spatialPitch + i / 2u" in packer
-assert "copy.blockCount = 2;" in packer
+assert "transpose.dstRepStride = transpose.repeatTimes == 1 ? 0 : CHANNELS_PER_BLOCK;" in packer
+assert "(i % BLOCKS_PER_TILE) * tile.spatialPitch + i / BLOCKS_PER_TILE" in packer
+assert "copy.blockCount = BLOCKS_PER_TILE;" in packer
 packed_copy = source.index("Packed GM -> B1 once")
-dispatch = source.index("if (taskId % coreCount != coreIdx)")
-d_loop = source.index("for (int64_t dominantDiagonal = diagHBase / Hin", packed_copy)
-kd_loop = source.index("for (int64_t kd = kdBegin; kd >= kdEnd; --kd)", packed_copy)
-kh_loop = source.index("for (int64_t kh = khBegin; kh <= khEnd; ++kh)", kd_loop)
-row_loop = source.index("for (int64_t row = rowBegin; row < rowEnd; ++row)", packed_copy)
-kw_loop = source.index("for (uint32_t kw = 0; kw < A1_SLOT_COUNT; ++kw)", row_loop)
+dispatch = source.index("if (firstCoutBlock >= coutBlockCount)")
+kd_loop = source.index("for (int64_t kd = 0; kd < Kd; ++kd)", packed_copy)
+kh_loop = source.index("for (int64_t kh = 0; kh < Kh; ++kh)", kd_loop)
+d_loop = source.index("for (int64_t dominantDiagonal = firstDominantDiagonal", kh_loop)
+tile_loop = source.index("for (uint32_t outputTile = 0; outputTile < outputTileCount; ++outputTile)", d_loop)
+kw_loop = source.index("for (uint32_t kw = 0; kw < A1_SLOT_COUNT; ++kw)", tile_loop)
 kpart_loop = source.index("for (uint32_t kPart = 0; kPart < 2; ++kPart)", kw_loop)
-fixpipe = source.index("AscendC::Fixpipe<float, float, AscendC::CFG_ROW_MAJOR>", kpart_loop)
-assert dispatch < packed_copy < d_loop < kd_loop < kh_loop < row_loop < kw_loop < kpart_loop < fixpipe
+fixpipe = source.index("AscendC::Fixpipe<OutputT, float, AscendC::CFG_ROW_MAJOR>", kpart_loop)
+assert dispatch < packed_copy < kd_loop < kh_loop < d_loop < tile_loop < kw_loop < kpart_loop < fixpipe
 
-mode3 = source[source.index("} else if constexpr (schMode == 3)"):]
-assert mode3.count("AscendC::Fixpipe<float, float, AscendC::CFG_ROW_MAJOR>") == 1
+direct = source[source.index("} else if constexpr (schMode == FCONV_TPL_SCH_MODE_DIRECT)"):]
+assert direct.count("AscendC::Fixpipe<OutputT, float, AscendC::CFG_ROW_MAJOR>") == 1
 assert "a1Local[kw * A1_SLOT_ELEMENTS]" in source
 assert "nextKw * A1_SLOT_ELEMENTS" in source
 assert "a1Reusable[nextKw]" in source
 assert "a1Ready[nextKw]" in source
-assert "if(kh<khEnd){++nextKh;}elseif(kd>kdEnd){--nextKd;nextKh=khBegin;}" in compact
+assert "for(int64_tcb=coutBlock;cb<coutBlockCount&&!hasNextATile;cb+=coreCount)" in compact
 
 
 def check_k_pipeline(rows):
@@ -127,38 +130,34 @@ def check_fused_task_distribution(input_tasks, weight_tasks, workers):
     assert max(counts) - min(counts) <= 1
 
 
-def check_slab_distribution(cin_blocks, fused_groups, workers):
-    """Every B1 slab has exactly one owner, selected before its GM load."""
+def check_flat_distribution(cin_blocks, fused_groups, cout_blocks, workers):
+    """Every (B1 slab, Cout block) pair has exactly one owner."""
     owner_counts = [0] * workers
     owners = []
-    task = 0
-    for _ in range(cin_blocks):
-        for _ in range(fused_groups):
-            owner = task % workers
+    for slab in range(cin_blocks * fused_groups):
+        for cout_block in range(cout_blocks):
+            owner = (slab * cout_blocks + cout_block) % workers
             owners.append(owner)
             owner_counts[owner] += 1
-            task += 1
-    assert len(owners) == cin_blocks * fused_groups
+    assert len(owners) == cin_blocks * fused_groups * cout_blocks
     assert max(owner_counts) - min(owner_counts) <= 1
     assert all(sum(owner == core for core in range(workers)) == 1 for owner in owners)
 
 
 def check_iteration_bounds(depth, height, kd_count, kh_count, diag_size):
-    """Every fused D*H slab must enumerate exactly its valid output coordinates."""
+    """The kd -> kh -> input-D traversal must enumerate every contribution once."""
     dout = depth - kd_count + 1
     hout = height - kh_count + 1
     for base in range(0, depth * height, diag_size):
         end = min(base + diag_size, depth * height)
         actual = []
-        for input_d in range(base // height, (end - 1) // height + 1):
-            input_h_begin = max(base - input_d * height, 0)
-            input_h_end = min(end - input_d * height, height)
-            kd_begin = min(input_d, kd_count - 1)
-            kd_end = max(input_d - dout + 1, 0)
-            kh_begin = max(input_h_begin - hout + 1, 0)
-            kh_end = min(input_h_end - 1, kh_count - 1)
-            for kd in range(kd_begin, kd_end - 1, -1):
-                for kh in range(kh_begin, kh_end + 1):
+        for kd in range(kd_count):
+            for kh in range(kh_count):
+                for input_d in range(base // height, (end - 1) // height + 1):
+                    if not 0 <= input_d - kd < dout:
+                        continue
+                    input_h_begin = max(base - input_d * height, 0)
+                    input_h_end = min(end - input_d * height, height)
                     for row in range(max(input_h_begin - kh, 0),
                                      min(input_h_end - kh, hout)):
                         actual.append((input_d, row + kh, kd, kh, input_d - kd, row))
@@ -174,55 +173,54 @@ def check_iteration_bounds(depth, height, kd_count, kh_count, diag_size):
 
 
 def check_tile_successors(cout_blocks, depth, height, kd_count, kh_count, base, count):
-    """Prefetch successor must match cout -> input-D -> kd -> kh order."""
+    """A1 successor must match cout -> kd -> kh and skip empty A tiles."""
     dout = depth - kd_count + 1
     hout = height - kh_count + 1
     end = base + count
     first_d, last_d = base // height, (end - 1) // height
 
-    def bounds(input_d):
-        input_h_begin = max(base - input_d * height, 0)
-        input_h_end = min(end - input_d * height, height)
-        return (min(input_d, kd_count - 1), max(input_d - dout + 1, 0),
-                max(input_h_begin - hout + 1, 0),
-                min(input_h_end - 1, kh_count - 1))
+    def sections(kd, kh):
+        result = []
+        for input_d in range(first_d, last_d + 1):
+            if not 0 <= input_d - kd < dout:
+                continue
+            input_h_begin = max(base - input_d * height, 0)
+            input_h_end = min(end - input_d * height, height)
+            row_begin = max(input_h_begin - kh, 0)
+            row_end = min(input_h_end - kh, hout)
+            if row_begin < row_end:
+                result.append((input_d, row_begin, row_end))
+        return result
 
     tiles = []
     for cout in range(cout_blocks):
-        for input_d in range(first_d, last_d + 1):
-            kd_begin, kd_end, kh_begin, kh_end = bounds(input_d)
-            tiles.extend((cout, input_d, kd, kh)
-                         for kd in range(kd_begin, kd_end - 1, -1)
-                         for kh in range(kh_begin, kh_end + 1))
+        for kd in range(kd_count):
+            for kh in range(kh_count):
+                current_sections = sections(kd, kh)
+                if current_sections:
+                    tiles.append((cout, kd, kh, current_sections))
 
-    for index, (cout, input_d, kd, kh) in enumerate(tiles):
-        kd_begin, kd_end, kh_begin, kh_end = bounds(input_d)
-        if kh < kh_end:
-            successor = (cout, input_d, kd, kh + 1)
-        elif kd > kd_end:
-            successor = (cout, input_d, kd - 1, kh_begin)
-        elif input_d < last_d:
-            next_kd, _, next_kh, _ = bounds(input_d + 1)
-            successor = (cout, input_d + 1, next_kd, next_kh)
-        elif cout + 1 < cout_blocks:
-            next_kd, _, next_kh, _ = bounds(first_d)
-            successor = (cout + 1, first_d, next_kd, next_kh)
-        else:
-            successor = None
-        assert successor == (tiles[index + 1] if index + 1 < len(tiles) else None)
-        if successor is not None:
-            _, next_d, _, next_kh = successor
-            next_input_h = max(base - next_d * height, 0)
-            next_row = max(next_input_h - next_kh, 0)
-            assert (next_d * height + next_row + next_kh - base ==
-                    next_d * height + max(next_input_h, next_kh) - base)
+    keys = [(cout, kd, kh) for cout, kd, kh, _ in tiles]
+    expected_keys = [
+        (cout, kd, kh)
+        for cout in range(cout_blocks)
+        for kd in range(kd_count)
+        for kh in range(kh_count)
+        if sections(kd, kh)
+    ]
+    assert keys == expected_keys
+    for tile in tiles:
+        # One A tile may now cover more than one input depth.
+        assert tile[3] == sorted(tile[3])
 
 
 def check_b1_diagonal_prefetch(channels, depth, height, width, kd_count, kh_count,
-                               cin_size, diag_size, workers):
+                               cin_size, diag_size, cout_blocks, workers):
     """Released B1 rows must exactly reconstruct the next slab owned by the core."""
     dout = depth - kd_count + 1
     hout = height - kh_count + 1
+    wout = width - 3 + 1
+    output_tile = 128
     group_count = (depth * height + diag_size - 1) // diag_size
     cin_blocks = (channels + cin_size - 1) // cin_size
     tasks = []
@@ -236,11 +234,25 @@ def check_b1_diagonal_prefetch(channels, depth, height, width, kd_count, kh_coun
 
     eligible = 0
     fallback = 0
-    for task_id, current in enumerate(tasks):
-        next_id = task_id + workers
-        if next_id >= len(tasks):
-            continue
-        assert next_id % workers == task_id % workers
+    transitions = []
+    for task_id in range(len(tasks)):
+        flat_base = task_id * cout_blocks
+        for core in range(workers):
+            owned = [cout_block for cout_block in range(cout_blocks)
+                     if (flat_base + cout_block) % workers == core]
+            if not owned:
+                continue
+            next_flat = flat_base + owned[-1] + workers
+            if next_flat >= len(tasks) * cout_blocks:
+                continue
+            next_id, next_cout = divmod(next_flat, cout_blocks)
+            next_owned = [cout_block for cout_block in range(cout_blocks)
+                          if (next_id * cout_blocks + cout_block) % workers == core]
+            assert next_cout == next_owned[0]
+            transitions.append((task_id, next_id))
+
+    for task_id, next_id in transitions:
+        current = tasks[task_id]
         cin_base, cin_now, base, count = current
         next_cin_base, next_cin_now, next_base, next_count = tasks[next_id]
         can_prefetch = count == diag_size and next_count == diag_size and next_cin_now == cin_now
@@ -251,20 +263,34 @@ def check_b1_diagonal_prefetch(channels, depth, height, width, kd_count, kh_coun
 
         released = []
         end = base + count
-        for input_d in range(base // height, (end - 1) // height + 1):
-            input_h_begin = max(base - input_d * height, 0)
-            input_h_end = min(end - input_d * height, height)
-            kd_end = max(input_d - dout + 1, 0)
-            kh_begin = max(input_h_begin - hout + 1, 0)
-            kh_end = min(input_h_end - 1, kh_count - 1)
-            for kd in range(min(input_d, kd_count - 1), kd_end - 1, -1):
-                for kh in range(kh_begin, kh_end + 1):
-                    for row in range(max(input_h_begin - kh, 0),
-                                     min(input_h_end - kh, hout)):
-                        diagonal = input_d * height + row + kh - base
-                        if kd == kd_end and kh == min(row + kh, kh_end):
-                            released.append(diagonal)
-        assert released == list(range(diag_size))
+        for kd in range(kd_count):
+            for kh in range(kh_count):
+                for input_d in range(base // height, (end - 1) // height + 1):
+                    if not 0 <= input_d - kd < dout:
+                        continue
+                    input_h_begin = max(base - input_d * height, 0)
+                    input_h_end = min(end - input_d * height, height)
+                    row_begin = max(input_h_begin - kh, 0)
+                    row_end = min(input_h_end - kh, hout)
+                    spatial_begin = row_begin * wout
+                    spatial_end = row_end * wout
+                    for tile_begin in range(spatial_begin, spatial_end, output_tile):
+                        tile_end = min(tile_begin + output_tile, spatial_end)
+                        cursor = tile_begin
+                        while cursor < tile_end:
+                            row, _ = divmod(cursor, wout)
+                            fragment_end = min(tile_end, (row + 1) * wout)
+                            diagonal = input_d * height + row + kh - base
+                            input_h = row + kh
+                            if (kd == min(input_d, kd_count - 1) and
+                                    kh == min(input_h, kh_count - 1) and
+                                    fragment_end == (row + 1) * wout):
+                                released.append(diagonal)
+                            cursor = fragment_end
+        # The new traversal may retire physical rows out of numerical order,
+        # but every row must be retired exactly once.
+        assert len(released) == diag_size
+        assert sorted(released) == list(range(diag_size))
 
         prefetched = [None] * (next_cin_now * diag_size * width)
         expected = [None] * len(prefetched)
@@ -315,29 +341,27 @@ def check_full_convolution(cin, cout, depth, height, width, kd_count, kh_count,
                     expected[out_index(co, od, oh, ow)] = value
 
     actual = [0] * len(expected)
+    group_count = (depth * height + diag_size - 1) // diag_size
+    cout_block_count = (cout + cout_tile - 1) // cout_tile
     for core in range(workers):
-        task = 0
-        for cin_base in range(0, cin, cin_tile):
+        for cin_block, cin_base in enumerate(range(0, cin, cin_tile)):
             cin_now = min(cin_tile, cin - cin_base)
             half_k = cin_now // 2
-            for diag_base in range(0, depth * height, diag_size):
-                owns_slab = task % workers == core
-                task += 1
-                if not owns_slab:
-                    continue
+            for group, diag_base in enumerate(range(0, depth * height, diag_size)):
+                slab = cin_block * group_count + group
                 diag_end = min(diag_base + diag_size, depth * height)
-                for cout_base in range(0, cout, cout_tile):
+                for cout_block, cout_base in enumerate(range(0, cout, cout_tile)):
+                    if (slab * cout_block_count + cout_block) % workers != core:
+                        continue
                     cout_now = min(cout_tile, cout - cout_base)
-                    for dominant_diagonal in range(diag_base // height,
-                                                   (diag_end - 1) // height + 1):
-                        input_h_begin = max(diag_base - dominant_diagonal * height, 0)
-                        input_h_end = min(diag_end - dominant_diagonal * height, height)
-                        kd_begin = min(dominant_diagonal, kd_count - 1)
-                        kd_end = max(dominant_diagonal - dout + 1, 0)
-                        kh_begin = max(input_h_begin - hout + 1, 0)
-                        kh_end = min(input_h_end - 1, kh_count - 1)
-                        for kd in range(kd_begin, kd_end - 1, -1):
-                            for kh in range(kh_begin, kh_end + 1):
+                    for kd in range(kd_count):
+                        for kh in range(kh_count):
+                            for dominant_diagonal in range(diag_base // height,
+                                                           (diag_end - 1) // height + 1):
+                                if not 0 <= dominant_diagonal - kd < dout:
+                                    continue
+                                input_h_begin = max(diag_base - dominant_diagonal * height, 0)
+                                input_h_end = min(diag_end - dominant_diagonal * height, height)
                                 od = dominant_diagonal - kd
                                 row_begin = max(input_h_begin - kh, 0)
                                 row_end = min(input_h_end - kh, hout)
@@ -456,8 +480,8 @@ for task_case in ((7, 3, 8), (40, 39, 40), (81, 5, 40), (3496, 43, 40)):
 for rows in (1, 2, 3, 7, 14):
     check_k_pipeline(rows)
 
-for distribution_case in ((1, 1, 20), (8, 80, 20), (3, 14, 5)):
-    check_slab_distribution(*distribution_case)
+for distribution_case in ((1, 1, 1, 20), (8, 80, 2, 20), (3, 14, 5, 5)):
+    check_flat_distribution(*distribution_case)
 
 for bounds_case in ((4, 5, 3, 3, 2), (5, 4, 2, 2, 3), (20, 42, 3, 3, 4)):
     check_iteration_bounds(*bounds_case)
@@ -470,8 +494,10 @@ for successor_case in (
 ):
     check_tile_successors(*successor_case)
 
-eligible, fallback = check_b1_diagonal_prefetch(160, 4, 10, 18, 3, 3, 128, 4, 3)
-assert eligible > 0 and fallback > 0
+for prefetch_width in (18, 50, 130, 258):
+    eligible, fallback = check_b1_diagonal_prefetch(
+        160, 4, 10, prefetch_width, 3, 3, 128, 4, 3, 3)
+    assert eligible > 0 and fallback > 0
 
 for convolution_case in (
     (32, 16, 4, 5, 18, 3, 3, 32, 16, 2, 3),
@@ -482,5 +508,5 @@ for convolution_case in (
 
 print(
     f"PASS: {len(cases)} packed-GM/B1/L0B cases; exact B[K,N], "
-    "three-slot row/kw/K pipeline, diagonal B1 prefetch, and balanced slab ownership"
+    "three-slot row/kw/K pipeline, diagonal B1 prefetch, and balanced flattened ownership"
 )
