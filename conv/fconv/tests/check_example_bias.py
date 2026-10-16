@@ -1,0 +1,121 @@
+"""Compile/run the actual standalone example with host ACL API stubs.
+
+Checks CLI parsing, bias dtype/layout/values, and identical operands sent to
+native and Fconv. Does not validate device convolution arithmetic or timings.
+"""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+stub = r'''
+#pragma once
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include <limits>
+using aclError=int; using aclnnStatus=int; using aclrtStream=void*; using aclrtEvent=void*;
+enum aclDataType {ACL_FLOAT,ACL_FLOAT16,ACL_BF16};
+enum aclFormat {ACL_FORMAT_NCDHW,ACL_FORMAT_ND};
+constexpr int ACL_SUCCESS=0,ACL_ERROR_INTERNAL_ERROR=1,ACL_MEM_MALLOC_HUGE_FIRST=0;
+constexpr int ACL_MEMCPY_HOST_TO_DEVICE=0,ACL_MEMCPY_DEVICE_TO_HOST=1,ACL_EVENT_TIME_LINE=0;
+struct aclTensor {std::vector<int64_t> shape; aclDataType dtype; aclFormat format; void* data;};
+struct aclIntArray {};
+struct aclOpExecutor {aclTensor* output; aclTensor* bias;};
+inline aclTensor* lastFconvBias=nullptr;
+inline int aclInit(void*) {return 0;} inline int aclFinalize() {return 0;}
+inline int aclrtSetDevice(int) {return 0;} inline int aclrtResetDevice(int) {return 0;}
+inline int aclrtCreateStream(aclrtStream* s) {*s=nullptr;return 0;}
+inline int aclrtDestroyStream(aclrtStream) {return 0;}
+inline int aclrtSynchronizeStream(aclrtStream) {return 0;}
+inline int aclrtMalloc(void** p,size_t n,int) {*p=std::malloc(n);assert(*p);return 0;}
+inline int aclrtFree(void* p) {std::free(p);return 0;}
+inline int aclrtMemcpy(void* dst,size_t capacity,const void* src,size_t n,int) {assert(n<=capacity);std::memcpy(dst,src,n);return 0;}
+inline int aclrtCreateEventWithFlag(aclrtEvent* e,int) {*e=nullptr;return 0;}
+inline int aclrtRecordEvent(aclrtEvent,aclrtStream) {return 0;}
+inline int aclrtDestroyEvent(aclrtEvent) {return 0;}
+inline int aclrtEventElapsedTime(float* n,aclrtEvent,aclrtEvent) {*n=1;return 0;}
+inline uint16_t aclFloatToFloat16(float f) {_Float16 h=static_cast<_Float16>(f);uint16_t b;std::memcpy(&b,&h,2);return b;}
+inline float aclFloat16ToFloat(uint16_t b) {_Float16 h;std::memcpy(&h,&b,2);return h;}
+inline aclTensor* aclCreateTensor(const int64_t* shape,size_t rank,aclDataType dtype,const int64_t*,int,
+                                 aclFormat format,const int64_t*,size_t,void* data) {
+    return new aclTensor{{shape,shape+rank},dtype,format,data};
+}
+inline int aclDestroyTensor(const aclTensor* p) {delete p;return 0;}
+inline aclIntArray* aclCreateIntArray(const int64_t*,size_t) {return new aclIntArray;}
+inline int aclDestroyIntArray(const aclIntArray* p) {delete p;return 0;}
+inline void checkBias(aclTensor* bias,aclTensor* weight) {
+    if(!bias)return;
+    assert(bias->dtype==ACL_FLOAT && bias->format==ACL_FORMAT_ND);
+    assert(bias->shape.size()==1 && bias->shape[0]==weight->shape[0]);
+    for(int64_t c=0;c<bias->shape[0];++c)
+        assert(static_cast<float*>(bias->data)[c]==(int(c%17)-8)/8.f);
+}
+inline int aclnnFconvGetWorkspaceSize(aclTensor*,aclTensor* weight,aclTensor* bias,aclTensor* output,
+                                     uint64_t* size,aclOpExecutor** executor) {
+    checkBias(bias,weight);lastFconvBias=bias;
+    static aclOpExecutor e;e={output,bias};*executor=&e;*size=0;return 0;
+}
+inline int aclnnConvolutionGetWorkspaceSize(aclTensor*,aclTensor* weight,aclTensor* bias,
+        aclIntArray*,aclIntArray*,aclIntArray*,bool,aclIntArray*,int,aclTensor* output,int8_t,
+        uint64_t* size,aclOpExecutor** executor) {
+    assert(bias==lastFconvBias);checkBias(bias,weight);
+    static aclOpExecutor e;e={output,bias};*executor=&e;*size=0;return 0;
+}
+inline int execute(aclOpExecutor* e) {
+    int64_t spatial=e->output->shape[2]*e->output->shape[3]*e->output->shape[4];
+    int64_t count=e->output->shape[0]*e->output->shape[1]*spatial;
+    for(int64_t i=0;i<count;++i) {
+        float value=e->bias?static_cast<float*>(e->bias->data)[i/spatial%e->output->shape[1]]:0;
+        if(e->output->dtype==ACL_FLOAT)static_cast<float*>(e->output->data)[i]=value;
+        else {
+            uint16_t bits;
+            if(e->output->dtype==ACL_FLOAT16)bits=aclFloatToFloat16(value);
+            else {uint32_t b;std::memcpy(&b,&value,4);bits=b>>16;}
+            static_cast<uint16_t*>(e->output->data)[i]=bits;
+        }
+    }
+    return 0;
+}
+inline int aclnnFconv(void*,uint64_t,aclOpExecutor* e,aclrtStream) {return execute(e);}
+inline int aclnnConvolution(void*,uint64_t,aclOpExecutor* e,aclrtStream) {
+    int result=execute(e);
+    const char* bad=std::getenv("FCONV_TEST_BAD_BASELINE");
+    if(bad && e->output->dtype==ACL_FLOAT)
+        static_cast<float*>(e->output->data)[0]=std::strcmp(bad,"nan")==0?std::numeric_limits<float>::quiet_NaN():100;
+    return result;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='fconv_example_bias_') as tmp:
+    folder=Path(tmp)
+    for name in ('acl/acl.h','aclnnop/aclnn_convolution.h','aclnn_fconv.h','mstx/ms_tools_ext.h'):
+        header=folder/name
+        header.parent.mkdir(parents=True,exist_ok=True)
+        header.write_text(stub if name=='acl/acl.h' else '#include "acl/acl.h"\n')
+    executable=folder/'example'
+    subprocess.run(['g++','-std=c++17','-O1','-fsanitize=address,undefined','-fno-omit-frame-pointer',
+                    '-I',str(folder),str(root/'examples/test_aclnn_fconv.cpp'),'-o',str(executable)],check=True)
+    env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'}
+    count=0
+    for shapes in [('1,32,1,1,16','16,32,1,1,1','1,16,1,1,16'),
+                   ('1,32,3,3,18','16,32,3,3,3','1,16,1,1,16')]:
+        for dtype in ('fp32','fp16','bf16'):
+            for flags in ([],['--no-bias'],['--bias']):
+                result=subprocess.run([str(executable),*shapes,dtype,*flags],env=env,text=True,capture_output=True)
+                assert result.returncode==0, result.stdout+result.stderr
+                assert 'Correctness check PASSED' in result.stdout
+                assert ('bias = yes' if flags==['--bias'] else 'bias = no') in result.stdout
+                count+=1
+    for bad in ('nan','finite'):
+        result=subprocess.run([str(executable),'1,32,1,1,16','16,32,1,1,1','1,16,1,1,16','--bias'],
+                              env={**env,'FCONV_TEST_BAD_BASELINE':bad},text=True,capture_output=True)
+        assert result.returncode!=0 and 'Correctness check FAILED' in result.stdout
+    for flags in (['--bias','--no-bias'],['--unknown'],['1,2','1,2']):
+        result=subprocess.run([str(executable),*flags],env=env,capture_output=True)
+        assert result.returncode!=0
+    result=subprocess.run([str(executable),'--help'],env=env,text=True,capture_output=True)
+    assert result.returncode==0 and '--bias|--no-bias' in result.stdout
+print(f'PASS: {count} example runs; both convolution paths, all dtypes, default/explicit bias modes, shared bias operands, non-finite/mismatch rejection and CLI errors')

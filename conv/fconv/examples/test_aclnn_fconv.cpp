@@ -119,7 +119,7 @@ int Init(int32_t deviceId, aclrtStream* stream)
 template <typename T>
 int CreateAclTensor(
     const std::vector<T>& hostData, const std::vector<int64_t>& shape, void** deviceAddr, aclDataType dataType,
-    aclTensor** tensor)
+    aclTensor** tensor, aclFormat format = aclFormat::ACL_FORMAT_NCDHW)
 {
     auto size = GetShapeSize(shape) * sizeof(T);
     // 调用aclrtMalloc申请device侧内存
@@ -135,8 +135,9 @@ int CreateAclTensor(
     }
     // 调用aclCreateTensor接口创建aclTensor
     *tensor = aclCreateTensor(
-        shape.data(), shape.size(), dataType, strides.data(), 0, aclFormat::ACL_FORMAT_NCDHW, shape.data(),
+        shape.data(), shape.size(), dataType, strides.data(), 0, format, shape.data(),
         shape.size(), *deviceAddr);
+    CHECK_RET(*tensor != nullptr, return ACL_ERROR_INTERNAL_ERROR);
     return 0;
 }
 void Finalize(int32_t deviceId, aclrtStream& stream)
@@ -147,7 +148,7 @@ void Finalize(int32_t deviceId, aclrtStream& stream)
 }
 
 int executeBaselineConvolution(
-    aclTensor* input, aclTensor* weight, aclTensor* golden, aclIntArray* strides, aclIntArray* pads,
+    aclTensor* input, aclTensor* weight, aclTensor* bias, aclTensor* golden, aclIntArray* strides, aclIntArray* pads,
     aclIntArray* dilations, aclIntArray* outPads, const std::vector<int64_t>& shapeResult,
     aclrtStream& stream, aclDataType dataType, float* elapsedMs)
 {
@@ -163,7 +164,7 @@ int executeBaselineConvolution(
 
         // Use explicit HF32 for an apples-to-apples comparison with FConv's HF32 MMADs.
         auto ret = aclnnConvolutionGetWorkspaceSize(
-            input, weight, nullptr, strides, pads, dilations,
+            input, weight, bias, strides, pads, dilations,
             false, // transposed
             outPads,
             1, // groups
@@ -203,7 +204,7 @@ int executeBaselineConvolution(
 template <typename T>
 int aclnnFconvTest(
     std::vector<int64_t> shapeInput, std::vector<int64_t> shapeWeight, std::vector<int64_t> shapeResult,
-    aclrtStream& stream, aclDataType dataType)
+    aclrtStream& stream, aclDataType dataType, bool useBias)
 {
     aclError ret = ACL_SUCCESS;
     // [SIXTE]
@@ -273,6 +274,23 @@ int aclnnFconvTest(
     std::unique_ptr<void, aclError (*)(void*)> deviceDataGoldenPtr(deviceDataGolden, aclrtFree);
     CHECK_RET(ret == ACL_SUCCESS, return ret);
 
+    // Use one FP32 channel-bias vector for both implementations, including
+    // FP16/BF16 activations. Values are exactly representable in all three dtypes.
+    void* deviceBias = nullptr;
+    aclTensor* bias = nullptr;
+    std::unique_ptr<void, aclError (*)(void*)> deviceBiasPtr(nullptr, aclrtFree);
+    std::unique_ptr<aclTensor, aclnnStatus (*)(const aclTensor*)> biasTensorPtr(nullptr, aclDestroyTensor);
+    if (useBias) {
+        std::vector<float> biasData(shapeWeight[0]);
+        for (size_t channel = 0; channel < biasData.size(); ++channel) {
+            biasData[channel] = (static_cast<int>(channel % 17) - 8) / 8.0f;
+        }
+        ret = CreateAclTensor(biasData, {shapeWeight[0]}, &deviceBias, ACL_FLOAT, &bias, ACL_FORMAT_ND);
+        deviceBiasPtr.reset(deviceBias);
+        biasTensorPtr.reset(bias);
+        CHECK_RET(ret == ACL_SUCCESS, return ret);
+    }
+
     // Strides, Pads, OutPads, and Dilations (simplest case by default)
     std::vector<int64_t> convStrides;
     std::vector<int64_t> convPads;
@@ -310,6 +328,7 @@ int aclnnFconvTest(
     const int64_t gemmK = Cin * Kd * Kh * Kw;
     printf("m, n, k: %ld, %ld, %ld\n", gemmM, gemmN, gemmK);
 
+    bool passed = true;
     constexpr int kNumIters = 3;
     for (int iter = 0; iter < kNumIters; iter++) {
         uint64_t workspaceSize = 0;
@@ -318,7 +337,7 @@ int aclnnFconvTest(
 
         // ret = aclnnConvolutionGetWorkspaceSize(input, weight, nullptr, strides, pads, dilations, false, outPads, 1, result,
         //                                    1, &workspaceSize, &executor);
-        ret = aclnnFconvGetWorkspaceSize(input, weight, nullptr, result, &workspaceSize, &executor);
+        ret = aclnnFconvGetWorkspaceSize(input, weight, bias, result, &workspaceSize, &executor);
         CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnFconvGetWorkspaceSize failed. ERROR: %d\n", ret);
                        return ret);
 
@@ -366,7 +385,7 @@ int aclnnFconvTest(
             // ---- Correctness check against standard Convolution ----
             float baselineElapsedMs = 0.0f;
             ret = executeBaselineConvolution(
-                input, weight, golden, strides, pads, dilations, outPads, shapeResult, stream, dataType,
+                input, weight, bias, golden, strides, pads, dilations, outPads, shapeResult, stream, dataType,
                 &baselineElapsedMs);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("executeBaselineConvolution failed. ERROR: %d\n", ret);
                            return ret);
@@ -392,7 +411,7 @@ int aclnnFconvTest(
                 float a = DecodeValue(resultData[i], dataType);
                 float b = DecodeValue(goldenHost[i], dataType);
                 float diff = std::fabs(a - b);
-                if (diff > atol + rtol * std::fabs(b)) {
+                if (!std::isfinite(a) || !std::isfinite(b) || diff > atol + rtol * std::fabs(b)) {
                     if (mismatch < 50) { // print only a few
                         LOG_PRINT("Mismatch at %ld: fconv=%.6f  baseline=%.6f  diff=%.6f\n", i, a, b, diff);
                     }
@@ -408,6 +427,7 @@ int aclnnFconvTest(
             if (mismatch == 0) {
                 std::cout << "Correctness check PASSED" << std::endl;
             } else {
+                passed = false;
                 std::cout << "Correctness check FAILED (" << mismatch << " mismatches, " << match
                         << " matches, " << zeros_mismatch << " zero-mismatches)" << std::endl;
             }
@@ -417,7 +437,7 @@ int aclnnFconvTest(
     }
     ACL_CHECK(aclrtDestroyEvent(startEvent));
     ACL_CHECK(aclrtDestroyEvent(stopEvent));
-    return ACL_SUCCESS;
+    return passed ? ACL_SUCCESS : ACL_ERROR_INTERNAL_ERROR;
 }
 
 // Parses a comma-separated string like "1,128,258,258" into a vector<int64_t>
@@ -450,20 +470,47 @@ int main(int argc, char** argv)
 
     std::string dtypeName = "fp32";
 
-    // <inputShape> <weightShape> <resultShape> [fp32|fp16|bf16]
-    if (argc >= 4) {
-        shapeInput = ParseShape(argv[1]);
-        shapeWeight = ParseShape(argv[2]);
-        shapeResult = ParseShape(argv[3]);
-        if (argc >= 5) {
-            dtypeName = argv[4];
+    bool useBias = false;
+    bool explicitNoBias = false;
+    std::vector<std::string> positional;
+    for (int i = 1; i < argc; ++i) {
+        const std::string argument = argv[i];
+        if (argument == "--bias") {
+            useBias = true;
+        } else if (argument == "--no-bias") {
+            explicitNoBias = true;
+        } else if (argument == "--help" || argument == "-h") {
+            std::cout << "Usage: " << argv[0]
+                      << " [<N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout>]"
+                      << " [fp32|fp16|bf16] [--bias|--no-bias]\n"
+                      << "Bias is disabled by default; --bias supplies the same FP32 [Cout] bias to both kernels.\n";
+            return 0;
+        } else if (argument.rfind("--", 0) == 0) {
+            std::cerr << "Unknown option: " << argument << "\n";
+            return 1;
+        } else {
+            positional.push_back(argument);
         }
-    } else if (argc == 2) {
-        dtypeName = argv[1];
-    } else if (argc > 1) {
-        std::cerr << "Usage: " << argv[0]
-                  << " <N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout> [fp32|fp16|bf16]\n"
-                  << "Using defaults instead.\n";
+    }
+    if (useBias && explicitNoBias) {
+        std::cerr << "Choose either --bias or --no-bias.\n";
+        return 1;
+    }
+    try {
+        if (positional.size() == 3 || positional.size() == 4) {
+            shapeInput = ParseShape(positional[0]);
+            shapeWeight = ParseShape(positional[1]);
+            shapeResult = ParseShape(positional[2]);
+            if (positional.size() == 4) dtypeName = positional[3];
+        } else if (positional.size() == 1) {
+            dtypeName = positional[0];
+        } else if (!positional.empty()) {
+            std::cerr << "Expected three shapes and optional dtype; use --help for usage.\n";
+            return 1;
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "Invalid shape: " << error.what() << "\n";
+        return 1;
     }
 
     aclDataType dataType;
@@ -482,6 +529,7 @@ int main(int argc, char** argv)
     PrintShape("shapeWeight", shapeWeight);
     PrintShape("shapeResult", shapeResult);
     std::cout << "dtype = " << dtypeName << "\n";
+    std::cout << "bias = " << (useBias ? "yes" : "no") << "\n";
 
     if (shapeInput.size() != 5 || shapeWeight.size() != 5 || shapeResult.size() != 5) {
         std::cerr << "Fconv requires five dimensions for input, weights, and output.\n"
@@ -497,9 +545,9 @@ int main(int argc, char** argv)
     CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("Init acl failed. ERROR: %d\n", ret); return ret);
 
     if (dataType == ACL_FLOAT) {
-        ret = aclnnFconvTest<float>(shapeInput, shapeWeight, shapeResult, stream, dataType);
+        ret = aclnnFconvTest<float>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias);
     } else {
-        ret = aclnnFconvTest<uint16_t>(shapeInput, shapeWeight, shapeResult, stream, dataType);
+        ret = aclnnFconvTest<uint16_t>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias);
     }
     // The test's local smart pointers must free device resources before reset.
     Finalize(deviceId, stream);
