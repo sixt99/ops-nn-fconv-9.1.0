@@ -1,0 +1,34 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * Licensed under CANN Open Software License Agreement Version 2.0.
+ * See LICENSE in the root of this repository.
+ */
+#ifndef FCONV_OUTPUT_INIT_H
+#define FCONV_OUTPUT_INIT_H
+
+// Initialize GM before any atomic convolution writes. No output read is needed.
+// N=1 NCDHW: each channel occupies one contiguous spatial plane.
+// Direct-path planes and tile tails are multiples of 16 elements, so
+// DMA stores are 32-byte aligned. Workers own disjoint output chunks.
+__aicore__ inline void FconvInitOutputBias(
+    const AscendC::LocalTensor<float>& values, const AscendC::GlobalTensor<float>& output,
+    const AscendC::GlobalTensor<float>& bias, int64_t channels, int64_t spatial,
+    int64_t worker, int64_t workers)
+{
+    constexpr uint32_t TILE = 4096;
+    constexpr int32_t eventId = 0;
+    const int64_t tilesPerChannel = (spatial + TILE - 1) / TILE;
+    for (int64_t task = worker; task < channels * tilesPerChannel; task += workers) {
+        const int64_t channel = task / tilesPerChannel;
+        const int64_t begin = task % tilesPerChannel * TILE;
+        const uint32_t count = static_cast<uint32_t>(spatial - begin < TILE ? spatial - begin : TILE);
+        const int64_t offset = channel * spatial + begin;
+        AscendC::Duplicate(values, bias.GetValue(channel), count);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(eventId);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(eventId);
+        AscendC::DataCopy(output[offset], values, count);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(eventId);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventId);
+    }
+}
+#endif

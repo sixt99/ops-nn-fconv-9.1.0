@@ -46,12 +46,12 @@ inline int64_t GetBlockIdx() { return workerId; }
 inline int64_t GetBlockNum() { return blocks; }
 enum class TPosition { GM, A1, B1, A2, B2, CO1, VECIN };
 enum class Hardware { L0A, L0B, L0C };
-enum class HardEvent { MTE2_MTE1, MTE1_MTE2, MTE1_M, M_MTE1, M_FIX, FIX_M, FIX_S, M_S, MTE2_V, V_MTE3, MTE3_MTE2, MTE3_S };
+enum class HardEvent { MTE2_MTE1, MTE1_MTE2, MTE1_M, M_MTE1, M_FIX, FIX_M, FIX_S, M_S, MTE2_V, V_MTE3, MTE3_MTE2, MTE3_S, MTE3_V };
 using TEventID = unsigned;
-inline unsigned tokens[12][16]{}, allocated[12]{};
+inline unsigned tokens[13][16]{}, allocated[13]{};
 // Logical clocks model cross-pipeline ordering without treating C++ issue
 // order as completion order. Track MTE2, MTE1, Cube and Scalar independently.
-inline unsigned pipelineClock[4][4]{}, eventClock[12][16][4]{};
+inline unsigned pipelineClock[4][4]{}, eventClock[13][16][4]{};
 inline unsigned a1LastRead[3]{}, a1LastWrite[3]{};
 inline unsigned a1DependencyChecks = 0;
 template <HardEvent E>
@@ -307,6 +307,11 @@ inline void DataCopy(GlobalTensor<float> dst, LocalTensor<float> src, uint32_t c
 {
     assert(count % 8 == 0 && count <= 4096);
     for (unsigned i = 0; i < count; ++i) dst.at(i) = src.at(i);
+}
+inline void Duplicate(LocalTensor<float> dst, float value, uint32_t count)
+{
+    assert(count <= 4096);
+    for (uint32_t i=0; i<count; ++i) dst.at(i)=value;
 }
 inline void Adds(LocalTensor<float> dst, LocalTensor<float> src, float bias, uint32_t count)
 {

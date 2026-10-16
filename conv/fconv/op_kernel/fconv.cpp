@@ -20,7 +20,7 @@
 #include "fconv_input_pack.h"
 #include "fconv_weight_transpose.h"
 #include "fconv_bias.h"
-#include "fconv_bias_epilogue.h"
+#include "fconv_output_init.h"
 #include <type_traits>
 
 using namespace AscendC;
@@ -229,29 +229,40 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
         weightsGm.SetGlobalBuffer(weights, gemmM * gemmK);
         outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(y), gemmM * gemmN);
 
-        // Ensure the output tensor is zero
+        // Initialize atomic reduction output: FP32 bias, or zero for the other paths.
         if ASCEND_IS_AIV {
             constexpr uint32_t ZERO_TILE_ELEMS = 8192;
             AscendC::LocalMemAllocator<AscendC::Hardware::UB> ubAllocator;
             AscendC::LocalTensor<OutputT> zeroUb = ubAllocator.Alloc<OutputT>(ZERO_TILE_ELEMS);
-            AscendC::Duplicate(zeroUb, static_cast<OutputT>(0), ZERO_TILE_ELEMS);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            if constexpr (sizeof(OutputT) == sizeof(float)) {
+                if (tilingData.hasBias) {
+                    // Explicit FP32 view also type-checks in non-template FP16/BF16 builds.
+                    AscendC::GlobalTensor<float> biasOutputGm;
+                    biasOutputGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(y), Cout * gemmN);
+                    FconvInitOutputBias(zeroUb.ReinterpretCast<float>(), biasOutputGm, biasGm, Cout, gemmN,
+                        AscendC::GetBlockIdx(), AscendC::GetBlockNum() * AscendC::GetSubBlockNum());
+                }
+            }
+            if (!(tilingData.hasBias && sizeof(OutputT) == sizeof(float))) {
+                AscendC::Duplicate(zeroUb, static_cast<OutputT>(0), ZERO_TILE_ELEMS);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
 
-            const int64_t totalOutputElems = gemmM * gemmN;
-            const int64_t totalVecCores = AscendC::GetBlockNum() * AscendC::GetSubBlockNum();
-            const int64_t coreLinear = AscendC::GetBlockIdx();
-            for (int64_t outBase = coreLinear * ZERO_TILE_ELEMS; outBase < totalOutputElems;
-                 outBase += totalVecCores * ZERO_TILE_ELEMS) {
-                const int64_t remain = totalOutputElems - outBase;
-                const uint32_t copyElems = static_cast<uint32_t>(remain > ZERO_TILE_ELEMS ? ZERO_TILE_ELEMS : remain);
-                AscendC::DataCopyExtParams zeroCopyParams;
-                zeroCopyParams.blockCount = 1;
-                zeroCopyParams.blockLen = copyElems * sizeof(OutputT);
-                zeroCopyParams.srcStride = 0;
-                zeroCopyParams.dstStride = 0;
-                zeroCopyParams.rsv = 0;
-                AscendC::DataCopyPad(outputGm[outBase], zeroUb, zeroCopyParams);
+                const int64_t totalOutputElems = gemmM * gemmN;
+                const int64_t totalVecCores = AscendC::GetBlockNum() * AscendC::GetSubBlockNum();
+                const int64_t coreLinear = AscendC::GetBlockIdx();
+                for (int64_t outBase = coreLinear * ZERO_TILE_ELEMS; outBase < totalOutputElems;
+                     outBase += totalVecCores * ZERO_TILE_ELEMS) {
+                    const int64_t remain = totalOutputElems - outBase;
+                    const uint32_t copyElems = static_cast<uint32_t>(remain > ZERO_TILE_ELEMS ? ZERO_TILE_ELEMS : remain);
+                    AscendC::DataCopyExtParams zeroCopyParams;
+                    zeroCopyParams.blockCount = 1;
+                    zeroCopyParams.blockLen = copyElems * sizeof(OutputT);
+                    zeroCopyParams.srcStride = 0;
+                    zeroCopyParams.dstStride = 0;
+                    zeroCopyParams.rsv = 0;
+                    AscendC::DataCopyPad(outputGm[outBase], zeroUb, zeroCopyParams);
+                }
             }
             // Finish reading zeroUb before its storage is reused by the transpose.
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
@@ -1025,21 +1036,6 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             pipe.ReleaseEventID<AscendC::HardEvent::FIX_S>(fixDone);
             if constexpr (sizeof(InputT) == sizeof(float)) {
                 AscendC::SetHF32Mode(false);
-            }
-        }
-        // Broadcast bias after every AIC has completed its atomic reductions.
-        if constexpr (sizeof(OutputT) == sizeof(float)) {
-            if (tilingData.hasBias) {
-                AscendC::SyncAll<false>();
-                if ASCEND_IS_AIV {
-                    pipe.Reset();
-                    // This kernel is not a template: discarded branches must
-                    // still type-check in FP16/BF16 builds. Only FP32 executes here.
-                    AscendC::GlobalTensor<float> biasOutputGm;
-                    biasOutputGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(y), Cout * gemmN);
-                    FconvAddBiasAtEnd(pipe, biasOutputGm, biasGm, Cout, gemmN,
-                        AscendC::GetBlockIdx(), AscendC::GetBlockNum() * AscendC::GetSubBlockNum());
-                }
             }
         }
     }
