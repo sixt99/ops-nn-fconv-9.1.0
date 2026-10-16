@@ -166,6 +166,17 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                         "and output C must equal filter Cout."),
                 return ge::GRAPH_FAILED);
 
+    const auto* biasShape = context->GetOptionalInputShape(2);
+    tilingData.hasBias = biasShape != nullptr;
+    if (tilingData.hasBias) {
+        const auto* biasDesc = context->GetOptionalInputDesc(2);
+        OP_CHECK_IF(biasDesc == nullptr || biasDesc->GetDataType() != ge::DT_FLOAT ||
+                        biasShape->GetStorageShape().GetDimNum() != 1 ||
+                        biasShape->GetStorageShape().GetDim(0) != tilingData.Cout,
+                    OP_LOGE(context->GetNodeName(), "Fconv bias must be a FLOAT vector of length Cout."),
+                    return ge::GRAPH_FAILED);
+    }
+
     const bool isPointwise = tilingData.Kd == 1 && tilingData.Kh == 1 && tilingData.Kw == 1;
     const uint32_t tilingKey = isPointwise ?
         FCONV_POINTWISE_MATMUL_TILING_KEY : FCONV_DIRECT_TILING_KEY;
@@ -236,6 +247,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                         tilingData.l0cBytes % 2048 != 0 ||
                         tileM * tileN * sizeof(float) > tilingData.l0cBytes / 2 ||
                         tilingData.l1Bytes < 3u * 128u * (128u * sizeof(float) / elementBytes) * elementBytes +
+                            (tilingData.hasBias ? 8192u : 0u) +
                             tileK * ((static_cast<uint64_t>(tilingData.Win) + 15u) / 16u * 16u) * elementBytes,
                     OP_LOGE(context->GetNodeName(), "Fconv mode 3 tiles do not fit the reported L1/L0 capacities."),
                     return ge::GRAPH_FAILED);
@@ -310,7 +322,28 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
 
 
 
-    if (isPointwise) {
+    if (isPointwise && tilingData.hasBias) {
+        matmul_tiling::MultiCoreMatmulTiling mmTilingApi(ascendcPlatform);
+        const int64_t baseM = std::min<int64_t>(128, (m + 15) / 16 * 16);
+        const int64_t baseN = std::min<int64_t>(128, (n + 15) / 16 * 16);
+        mmTilingApi.SetDim(1);
+        mmTilingApi.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmulDataType);
+        mmTilingApi.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmulDataType);
+        mmTilingApi.SetCType(matmul_tiling::TPosition::CO1, matmul_tiling::CubeFormat::NZ,
+                            matmul_tiling::DataType::DT_FLOAT);
+        mmTilingApi.SetOrgShape(m, n, k);
+        mmTilingApi.SetShape(m, n, k);
+        mmTilingApi.SetSingleShape(baseM, baseN, k);
+        mmTilingApi.SetFixSplit(baseM, baseN);
+        mmTilingApi.EnableBias(false); // We seed the M-axis bias in user-managed L0C.
+        mmTilingApi.SetBufferSpace(static_cast<int64_t>(tilingData.l1Bytes) - 8192, -1, -1);
+        OP_CHECK_IF(mmTilingApi.GetTiling(tilingData.mmTiling) == -1 ||
+                        tilingData.mmTiling.baseM != baseM || tilingData.mmTiling.baseN != baseN ||
+                        tilingData.mmTiling.singleCoreM != baseM || tilingData.mmTiling.singleCoreN != baseN,
+                    OP_LOGE(context->GetNodeName(), "Fconv bias Matmul requires one base tile per iteration."),
+                    return ge::GRAPH_FAILED);
+        blockDim = std::min<int64_t>(requestedBlockDim, ((m + baseM - 1) / baseM) * ((n + baseN - 1) / baseN));
+    } else if (isPointwise) {
         matmul_tiling::MultiCoreMatmulTiling mmTilingApi(ascendcPlatform);
         mmTilingApi.SetDim(requestedBlockDim);
         mmTilingApi.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,

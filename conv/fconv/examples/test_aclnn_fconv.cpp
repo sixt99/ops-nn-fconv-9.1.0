@@ -318,7 +318,7 @@ int aclnnFconvTest(
 
         // ret = aclnnConvolutionGetWorkspaceSize(input, weight, nullptr, strides, pads, dilations, false, outPads, 1, result,
         //                                    1, &workspaceSize, &executor);
-        ret = aclnnFconvGetWorkspaceSize(input, weight, result, &workspaceSize, &executor);
+        ret = aclnnFconvGetWorkspaceSize(input, weight, nullptr, result, &workspaceSize, &executor);
         CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnFconvGetWorkspaceSize failed. ERROR: %d\n", ret);
                        return ret);
 

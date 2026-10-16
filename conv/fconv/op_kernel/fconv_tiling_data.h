@@ -19,6 +19,7 @@
 #include "kernel_tiling.h"
 
 struct FconvTilingData {
+    uint32_t hasBias;
     int64_t totalLength;
     int64_t tileNum;
     int64_t N;

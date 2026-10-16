@@ -48,9 +48,20 @@ void check_supported(const at::Tensor& input, const at::Tensor& weight,
     }
 }
 
+void check_bias(const at::Tensor& input, const at::Tensor& weight,
+                const c10::optional<at::Tensor>& bias)
+{
+    if (bias.has_value()) {
+        TORCH_CHECK(bias->device() == input.device() && bias->scalar_type() == at::kFloat &&
+                    bias->dim() == 1 && bias->numel() == weight.size(0) && bias->is_contiguous(),
+                    "fconv: bias must be a contiguous float32 vector of length Cout on the input device");
+    }
+}
+
 } // namespace
 
-at::Tensor fconv_impl_npu(const at::Tensor& input, const at::Tensor& weight)
+at::Tensor fconv_impl_npu(const at::Tensor& input, const at::Tensor& weight,
+                          const c10::optional<at::Tensor>& bias)
 {
     const c10::OptionalDeviceGuard device_guard(device_of(input));
     const auto sizes = output_sizes(input, weight);
@@ -60,12 +71,15 @@ at::Tensor fconv_impl_npu(const at::Tensor& input, const at::Tensor& weight)
     const at::Tensor contiguous_weight = weight.contiguous();
     at::Tensor result = at::empty(sizes, input.options());
 
-    run_aclnn_fconv(contiguous_input, contiguous_weight, result);
+    check_bias(input, weight, bias);
+    run_aclnn_fconv(contiguous_input, contiguous_weight, bias, result);
     return result;
 }
 
-at::Tensor fconv_impl_meta(const at::Tensor& input, const at::Tensor& weight)
+at::Tensor fconv_impl_meta(const at::Tensor& input, const at::Tensor& weight,
+                           const c10::optional<at::Tensor>& bias)
 {
+    check_bias(input, weight, bias);
     return at::empty(output_sizes(input, weight), input.options());
 }
 
@@ -73,7 +87,7 @@ at::Tensor fconv_impl_meta(const at::Tensor& input, const at::Tensor& weight)
 
 TORCH_LIBRARY(fconv_npu, m)
 {
-    m.def("fconv(Tensor input, Tensor weight) -> Tensor");
+    m.def("fconv(Tensor input, Tensor weight, Tensor? bias=None) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(fconv_npu, PrivateUse1, m)

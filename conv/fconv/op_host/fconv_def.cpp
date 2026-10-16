@@ -37,11 +37,12 @@ public:
             .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
                                  ge::FORMAT_ND, ge::FORMAT_NCDHW})
             .AutoContiguous();
-        // this->Input("bias")
-        //     .ParamType(OPTIONAL)
-        //     .DataType({ge::DT_FLOAT})
-        //     .Format({ge::FORMAT_NCDHW})
-        //     .UnknownShapeFormat({ge::FORMAT_NCDHW});
+        this->Input("bias")
+            .ParamType(OPTIONAL)
+            .DataType({ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
         // this->Attr("strides").AttrType(REQUIRED).ListInt();
         // this->Attr("pads").AttrType(OPTIONAL).ListInt({0, 0, 0, 0, 0, 0});
         // this->Attr("dilations").AttrType(OPTIONAL).ListInt({1, 1, 1, 1, 1});

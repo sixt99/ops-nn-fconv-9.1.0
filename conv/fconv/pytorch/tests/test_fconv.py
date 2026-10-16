@@ -63,6 +63,33 @@ class FconvTests(unittest.TestCase):
         )
         self.assertEqual(get_stats().fconv_calls, 1)
 
+    def test_fused_bias_broadcast_and_reduction(self) -> None:
+        # Channel tails, spatial tails, multiple pointwise tiles, and split
+        # direct reductions. A different bias on each channel catches axis bugs.
+        cases = [
+            ((1, 16, 1, 6, 6), (16, 16, 1, 1, 1)),
+            ((1, 32, 1, 12, 12), (17, 32, 1, 1, 1)),
+            ((1, 160, 1, 8, 32), (144, 160, 1, 1, 1)),
+            ((1, 32, 5, 7, 18), (16, 32, 3, 3, 3)),
+            ((1, 288, 3, 3, 18), (144, 288, 3, 3, 3)),
+        ]
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for input_shape, weight_shape in cases:
+                for zero_input in (True, False):
+                    with self.subTest(dtype=dtype, shape=input_shape, zero=zero_input):
+                        reset_stats()
+                        x = (torch.randn(input_shape) * 0.1).to(dtype)
+                        w = (torch.randn(weight_shape) * 0.1).to(dtype)
+                        if zero_input:
+                            x.zero_()
+                        bias = torch.linspace(-1, 1, weight_shape[0]).to(dtype)
+                        expected = torch.nn.functional.conv3d(x.float(), w.float(), bias.float())
+                        actual = fconv3d(x.npu(), w.npu(), bias.npu(), strict=True).float().cpu()
+                        torch.testing.assert_close(actual, expected,
+                                                   rtol=3e-2 if dtype == torch.bfloat16 else 5e-3,
+                                                   atol=3e-2 if dtype == torch.bfloat16 else 5e-3)
+                        self.assertEqual(get_stats().fconv_calls, 1)
+
     def test_padding_uses_native_fallback(self) -> None:
         input = torch.randn(1, 32, 3, 16, 16, dtype=torch.float32, device="npu")
         weight = torch.randn(16, 32, 3, 3, 3, dtype=torch.float32, device="npu")

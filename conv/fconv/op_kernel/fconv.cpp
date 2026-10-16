@@ -19,6 +19,7 @@
 #include "kernel_operator.h"
 #include "fconv_input_pack.h"
 #include "fconv_weight_transpose.h"
+#include "fconv_bias.h"
 #include <type_traits>
 
 using namespace AscendC;
@@ -29,6 +30,11 @@ using namespace AscendC;
 // exceed the 16-bit MTE2 instruction limit. Unit flags reduce synchronization
 // overhead without changing the matrix layout or numerical operation.
 constexpr static auto FCONV_POINTWISE_MM_CFG = GetMDLConfig(true, false, 0, false, false, false, true);
+constexpr static auto FCONV_BIAS_MM_CFG = [] {
+    auto config = GetNormalConfig(true);
+    config.enUnitFlag = false; // Caller explicitly synchronizes L0C initialization and writeback.
+    return config;
+}();
 
 // Load one flattened Hout x Wout tile into L0B. Each iteration moves one
 // C0 x 16 B fractal. Wout and tile boundaries are 16-element aligned,
@@ -66,7 +72,7 @@ __aicore__ inline void LoadFusedHoutWoutTile(
 }
 
 template <uint32_t schMode>
-__global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+__global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
 {
     using InputT = DTYPE_X1;
     using WeightT = DTYPE_FILTER;
@@ -74,6 +80,10 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     REGISTER_TILING_DEFAULT(FconvTilingData);
     GET_TILING_DATA(tilingData, tiling);
+    AscendC::GlobalTensor<float> biasGm;
+    if (tilingData.hasBias) {
+        biasGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(bias), tilingData.Cout);
+    }
 
     if constexpr (schMode == FCONV_TPL_SCH_MODE_POINTWISE_MATMUL) {
         // The template tiling key selects AIC_ONLY. Keep this guard because
@@ -82,6 +92,64 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             return;
         }
         const AscendC::tiling::TCubeTiling* mmTiling = &tilingData.mmTiling;
+        if (tilingData.hasBias) {
+            // One base tile per call permits accumulation into caller-owned L0C.
+            AscendC::TPipe biasPipe;
+            AscendC::TBuf<AscendC::TPosition::A1> biasBuffer;
+            biasPipe.InitBuffer(biasBuffer, 8192);
+            auto biasTile = biasBuffer.Get<float>();
+            AscendC::LocalMemAllocator<AscendC::Hardware::L0C> cAllocator;
+            auto cTile = cAllocator.Alloc<AscendC::TPosition::CO1, float>(mmTiling->baseM * mmTiling->baseN);
+            matmul::Matmul<
+                matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, WeightT>,
+                matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, InputT>,
+                matmul::MatmulType<AscendC::TPosition::CO1, CubeFormat::NZ, float>,
+                matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>, FCONV_BIAS_MM_CFG> mm;
+            REGIST_MATMUL_OBJ(&biasPipe, GetSysWorkSpacePtr(), mm, mmTiling);
+            AscendC::GlobalTensor<WeightT> weightsGm;
+            AscendC::GlobalTensor<InputT> inputGm;
+            AscendC::GlobalTensor<OutputT> outputGm;
+            weightsGm.SetGlobalBuffer(reinterpret_cast<__gm__ WeightT*>(filter), mmTiling->M * mmTiling->Ka);
+            inputGm.SetGlobalBuffer(reinterpret_cast<__gm__ InputT*>(x), mmTiling->Kb * mmTiling->N);
+            outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(y), mmTiling->M * mmTiling->N);
+            const uint32_t mTiles = (mmTiling->M + mmTiling->baseM - 1) / mmTiling->baseM;
+            const uint32_t nTiles = (mmTiling->N + mmTiling->baseN - 1) / mmTiling->baseN;
+            if constexpr (sizeof(InputT) == sizeof(float)) AscendC::SetHF32Mode(true);
+            int64_t loadedBiasOffset = -1;
+            for (uint32_t tile = AscendC::GetBlockIdx(); tile < mTiles * nTiles; tile += AscendC::GetBlockNum()) {
+                const uint32_t mOffset = tile % mTiles * mmTiling->baseM;
+                const uint32_t nOffset = tile / mTiles * mmTiling->baseN;
+                const uint32_t currentM = (mmTiling->M - mOffset < mmTiling->baseM ? mmTiling->M - mOffset : mmTiling->baseM);
+                const uint32_t currentN = (mmTiling->N - nOffset < mmTiling->baseN ? mmTiling->N - nOffset : mmTiling->baseN);
+                // Pad M in L0C to 16 rows, including pointwise channel tails.
+                const uint32_t alignedM = (currentM + 15) / 16 * 16;
+                if (loadedBiasOffset != mOffset) {
+                    FconvLoadBias(biasGm, biasTile, mOffset, currentM);
+                    loadedBiasOffset = mOffset;
+                }
+                FconvSeedBias(cTile, biasTile, alignedM, (currentN + 15) / 16 * 16);
+                mm.SetOrgShape(mmTiling->M, mmTiling->N, mmTiling->Ka, mmTiling->Kb);
+                mm.SetTail(currentM, currentN);
+                mm.SetTensorA(weightsGm[mOffset * mmTiling->Ka], false);
+                mm.SetTensorB(inputGm[nOffset], false);
+                mm.Iterate(true, cTile);
+                mm.End();
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::FixpipeParamsV220 fix{};
+                fix.mSize = currentM;
+                fix.nSize = currentN;
+                fix.srcStride = alignedM;
+                fix.dstStride = mmTiling->N;
+                fix.ndNum = 1;
+                if constexpr (sizeof(OutputT) == sizeof(float)) fix.quantPre = QuantMode_t::NoQuant;
+                else if constexpr (std::is_same<OutputT, bfloat16_t>::value) fix.quantPre = QuantMode_t::F322BF16;
+                else fix.quantPre = QuantMode_t::F322F16;
+                AscendC::Fixpipe<OutputT, float, AscendC::CFG_ROW_MAJOR>(outputGm[mOffset * mmTiling->N + nOffset], cTile, fix);
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+            if constexpr (sizeof(InputT) == sizeof(float)) AscendC::SetHF32Mode(false);
+            return;
+        }
         const uint32_t blockIdx = AscendC::GetBlockIdx();
         if (blockIdx >= mmTiling->usedCoreNum) {
             return;
@@ -237,7 +305,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             constexpr uint32_t BLOCK_COLS = 32 / sizeof(InputT);
             constexpr uint32_t BLOCK_ELEMENTS = BLOCK_ROWS * BLOCK_COLS;
             constexpr int64_t A1_RESERVED_BYTES = A1_SLOT_COUNT * A1_SLOT_ELEMENTS * sizeof(WeightT);
-            const int64_t B1_RESERVED_BYTES = static_cast<int64_t>(l1Bytes) - A1_RESERVED_BYTES;
+            const int64_t B1_RESERVED_BYTES = static_cast<int64_t>(l1Bytes) - A1_RESERVED_BYTES - (tilingData.hasBias ? 8192 : 0);
 
             const int64_t coutSize = Cout < 128 ? Cout : 128;
             const int64_t cinSize = Cin < CIN_TILE_SIZE ? Cin : CIN_TILE_SIZE;
@@ -271,6 +339,13 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
             AscendC::LocalTensor<InputT> b2Local =
                 l0bAllocator.Alloc<AscendC::TPosition::B2, InputT>(2 * bSlotElements);
             AscendC::LocalTensor<float> cLocal = l0cAllocator.Alloc<AscendC::TPosition::CO1, float>(2 * cHalfElements);
+
+            AscendC::TBuf<AscendC::TPosition::A1> biasBuffer;
+            AscendC::LocalTensor<float> biasTile;
+            if (tilingData.hasBias) {
+                pipe.InitBuffer(biasBuffer, 8192);
+                biasTile = biasBuffer.Get<float>();
+            }
 
             // Reserve slot events through TPipe on AIC only; these events do not exist on AIV.
             AscendC::TEventID a1Ready[A1_SLOT_COUNT]{};    // GM -> A1 slot i is ready
@@ -424,6 +499,9 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                             const int64_t coutBase = coutBlock * coutSize;
                             const int64_t coutNow = coutBase + coutSize <= Cout ? coutSize : Cout - coutBase;
                             const uint16_t M = static_cast<uint16_t>(coutNow);
+                            if (tilingData.hasBias && cinBlock == 0) {
+                                FconvLoadBias(biasGm, biasTile, coutBase, M);
+                            }
                             const uint16_t K = static_cast<uint16_t>(cinNow);
                             const uint32_t mBlocks = M >> 4;
                             const uint16_t halfK = K >> 1;
@@ -644,6 +722,9 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                             const uint16_t N = static_cast<uint16_t>(
                                                 spatialEnd - tileBegin < OUTPUT_TILE_SIZE ? spatialEnd - tileBegin :
                                                                                             OUTPUT_TILE_SIZE);
+                                            // Exactly one partial result owns each output's bias:
+                                            // Cin block 0 and the kd=kh=0 contribution.
+                                            const bool seedBias = tilingData.hasBias && cinBlock == 0 && kd == 0 && kh == 0;
                                             AscendC::MmadParams mm{};
                                             mm.m = M;
                                             mm.n = N;
@@ -657,9 +738,12 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR y, GM_ADDR w
                                                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(aReady[kPart]);
                                                     if (kw == 0 && kPart == 0) {
                                                         AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(cReusable[cHalf]);
+                                                        if (seedBias) {
+                                                            FconvSeedBias(cLocal[cHalf * cHalfElements], biasTile, M, N);
+                                                        }
                                                     }
 
-                                                    mm.cmatrixInitVal = kw == 0 && kPart == 0;
+                                                    mm.cmatrixInitVal = !seedBias && kw == 0 && kPart == 0;
                                                     AscendC::Mmad(
                                                         cLocal[cHalf * cHalfElements], a2Local[kPart * M * halfK],
                                                         b2Local[kPart * bSlotElements], mm);

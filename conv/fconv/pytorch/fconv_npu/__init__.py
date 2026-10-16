@@ -273,11 +273,8 @@ def fconv3d(
             ),
             flush=True,
         )
-    result = torch.ops.fconv_npu.fconv(contiguous_input, contiguous_weight)
-    if bias is not None:
-        # The result is fresh and unaliased. Updating it in place avoids
-        # allocating a second full-size activation during VAE decoding.
-        result.add_(bias.to(result.dtype).reshape(1, -1, 1, 1, 1))
+    fused_bias = _as_nd(bias.to(torch.float32)) if bias is not None else None
+    result = torch.ops.fconv_npu.fconv(contiguous_input, contiguous_weight, fused_bias)
     with _stats_lock:
         _fconv_calls += 1
     return result
