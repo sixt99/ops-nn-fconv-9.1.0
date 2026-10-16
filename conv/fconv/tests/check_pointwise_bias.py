@@ -60,7 +60,7 @@ template<class T> void check(unsigned m,unsigned n,unsigned k,unsigned cores,boo
     std::vector<float> bias(m);
     for(unsigned i=0;i<x.size();++i) x[i]=T(zero ? 0.f : float(int(i%7)-3)/8);
     for(unsigned i=0;i<weights.size();++i) weights[i]=T(float(int(i%5)-2)/8);
-    for(unsigned i=0;i<m;++i) bias[i]=float(int(i%13)-6)/4;
+    for(unsigned i=0;i<m;++i) bias[i]=zero ? 1.000123f + float(i % 13) * 0.000017f : float(int(i%13)-6)/4;
     AscendC::l1Capacity=512*1024; AscendC::l0cCapacity=128*1024;
     AscendC::blocks=cores;
     AscendC::atomic=false;

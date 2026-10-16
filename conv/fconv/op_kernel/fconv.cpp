@@ -100,6 +100,10 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             auto biasTile = biasBuffer.Get<float>();
             AscendC::LocalMemAllocator<AscendC::Hardware::L0C> cAllocator;
             auto cTile = cAllocator.Alloc<AscendC::TPosition::CO1, float>(mmTiling->baseM * mmTiling->baseN);
+            AscendC::LocalMemAllocator<AscendC::Hardware::L0A> biasAAllocator;
+            AscendC::LocalMemAllocator<AscendC::Hardware::L0B> biasBAllocator;
+            auto biasA = biasAAllocator.Alloc<AscendC::TPosition::A2, float>(mmTiling->baseM * 8);
+            auto biasB = biasBAllocator.Alloc<AscendC::TPosition::B2, float>(mmTiling->baseN * 8);
             matmul::Matmul<
                 matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, WeightT>,
                 matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, InputT>,
@@ -127,7 +131,8 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                     FconvLoadBias(biasGm, biasTile, mOffset, currentM);
                     loadedBiasOffset = mOffset;
                 }
-                FconvSeedBias(cTile, biasTile, alignedM, (currentN + 15) / 16 * 16);
+                FconvSeedBias(cTile, biasTile, biasA, biasB, alignedM, (currentN + 15) / 16 * 16,
+                    sizeof(InputT) == sizeof(float));
                 mm.SetOrgShape(mmTiling->M, mmTiling->N, mmTiling->Ka, mmTiling->Kb);
                 mm.SetTail(currentM, currentN);
                 mm.SetTensorA(weightsGm[mOffset * mmTiling->Ka], false);
@@ -739,7 +744,12 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                                                     if (kw == 0 && kPart == 0) {
                                                         AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(cReusable[cHalf]);
                                                         if (seedBias) {
-                                                            FconvSeedBias(cLocal[cHalf * cHalfElements], biasTile, M, N);
+                                                            // Half 0 already holds this tile's operands. Half 1 is
+                                                            // free here; the following prefetch reloads it before use.
+                                                            FconvSeedBias(cLocal[cHalf * cHalfElements], biasTile,
+                                                                a2Local[M * halfK].template ReinterpretCast<float>(),
+                                                                b2Local[bSlotElements].template ReinterpretCast<float>(),
+                                                                M, N, sizeof(InputT) == sizeof(float));
                                                         }
                                                     }
 

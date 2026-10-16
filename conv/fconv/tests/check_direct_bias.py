@@ -39,7 +39,7 @@ void check(int cin,int cout,int din,int hin,int wout,int slab,int cores,bool bia
     std::vector<float> bias(biased?cout:0);
     for(size_t i=0;i<input.size();++i) input[i]=T(zero?0:float(int(i%7)-3));
     for(size_t i=0;i<weights.size();++i) weights[i]=T(float(int(i%5)-2));
-    for(int m=0;m<int(bias.size());++m) bias[m]=float(m%9-4)/4;
+    for(int m=0;m<int(bias.size());++m) bias[m]=zero ? 1.000123f + float(m % 9) * 0.000017f : float(m%9-4)/4;
     for(int c=0;c<cin;++c) for(int d=0;d<din;++d) for(int h=0;h<hin;++h) for(int w=0;w<win;++w)
         packed[(((size_t(c/c0)*din+d)*hin+h)*win+w)*c0+c%c0]=input[((size_t(c)*din+d)*hin+h)*win+w];
     AscendC::l1Capacity=l1Bytes; AscendC::l0cCapacity=128*1024; AscendC::blocks=cores;
@@ -71,13 +71,15 @@ void check(int cin,int cout,int din,int hin,int wout,int slab,int cores,bool bia
 int main() {
     for(bool bias:{false,true}) for(int slab:{1,2,8,40}) {
         check<float>(32,16,5,7,16,slab,3,bias);
+        check<float>(32,16,3,3,16,slab,3,bias,true);
+        check<half,half>(32,16,3,3,16,slab,3,bias,true);
         check<float>(160,144,3,3,16,slab,3,bias);
         check<half>(288,144,3,3,16,slab,3,bias);
         check<bfloat16_t>(32,16,4,5,48,slab,2,bias);
         check<half,half>(288,144,3,3,16,slab,3,bias,true);
         check<bfloat16_t,bfloat16_t>(288,144,3,3,16,slab,3,bias,true);
     }
-    std::cout<<"PASS: 48 actual main direct-branch cases, with/without bias, split reductions, slabs, tails and multicore coverage\n";
+    std::cout<<"PASS: 64 actual main direct-branch cases, with/without bias, split reductions, slabs, tails and multicore coverage\n";
 }
 '''
 with tempfile.TemporaryDirectory(prefix='fconv_bias_direct_') as tmp:

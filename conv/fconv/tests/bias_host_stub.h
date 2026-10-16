@@ -11,6 +11,7 @@
 #define __aicore__
 constexpr int PIPE_M = 0;
 constexpr int PIPE_ALL = 1;
+constexpr int PIPE_MTE2 = 2;
 using half = _Float16;
 struct bfloat16_t {
     uint16_t bits = 0;
@@ -105,7 +106,8 @@ void PipeBarrier()
         }
     }
 }
-inline void SetHF32Mode(bool) {}
+inline bool hf32Enabled = false;
+inline void SetHF32Mode(bool enabled) { hf32Enabled = enabled; }
 template <class T>
 void SetAtomicAdd()
 {
@@ -116,15 +118,30 @@ template <class T>
 struct LocalTensor {
     std::shared_ptr<std::vector<T>> storage;
     size_t offset = 0;
+    std::shared_ptr<void> owner;
+    T* alias = nullptr;
+    size_t aliasSize = 0;
+    TPosition position = TPosition::A1;
+    size_t size() const { return alias ? aliasSize : storage->size(); }
     LocalTensor operator[](size_t i) const
     {
-        assert(offset + i < storage->size());
-        return {storage, offset + i};
+        assert(offset + i < size());
+        auto result = *this;
+        result.offset += i;
+        return result;
     }
     T& at(size_t i) const
     {
-        assert(offset + i < storage->size());
-        return (*storage)[offset + i];
+        assert(offset + i < size());
+        return alias ? alias[offset + i] : (*storage)[offset + i];
+    }
+    template<class U> LocalTensor<U> ReinterpretCast() const
+    {
+        assert(offset * sizeof(T) % sizeof(U) == 0);
+        auto keepAlive = alias ? owner : std::shared_ptr<void>(storage);
+        auto ptr = reinterpret_cast<U*>(alias ? alias : storage->data());
+        return {nullptr, offset * sizeof(T) / sizeof(U), keepAlive, ptr,
+            size() * sizeof(T) / sizeof(U), position};
     }
 };
 template <class T>
@@ -155,14 +172,14 @@ struct TQue {
             a1Storage = storage.get();
             a1SlotElements = bytes / sizeof(T) / 3;
         }
-        return {storage, 0};
+        return {storage, 0, {}, nullptr, 0, P};
     }
 };
 template <TPosition P>
 struct TBuf {
     unsigned bytes = 0;
     template <class T> LocalTensor<T> Get() {
-        return {std::make_shared<std::vector<T>>(bytes / sizeof(T)), 0};
+        return {std::make_shared<std::vector<T>>(bytes / sizeof(T)), 0, {}, nullptr, 0, P};
     }
 };
 struct TPipe {
@@ -195,7 +212,7 @@ struct LocalMemAllocator {
     LocalTensor<T> Alloc(unsigned n)
     {
         assert(n * sizeof(T) <= (H == Hardware::L0C ? l0cCapacity : 65536));
-        return {std::make_shared<std::vector<T>>(n), 0};
+        return {std::make_shared<std::vector<T>>(n), 0, {}, nullptr, 0, P};
     }
 };
 struct DataCopyParams {
@@ -207,14 +224,10 @@ template <class T> struct InitConstValueParams {
     T initValue;
 };
 template <class T> void InitConstValue(LocalTensor<T> dst, InitConstValueParams<T> p) {
+    unsigned block = (dst.position == TPosition::A2 || dst.position == TPosition::B2) ? 512 : 32;
     for (unsigned i = 0; i < p.repeatTimes; ++i)
-        for (unsigned j = 0; j < p.blockNum * 32 / sizeof(T); ++j)
-            dst.at(i * (p.blockNum + p.dstGap) * 32 / sizeof(T) + j) = p.initValue;
-}
-inline void DataCopy(LocalTensor<float> dst, LocalTensor<float> src, DataCopyParams p, DataCopyEnhancedParams) {
-    assert(p.blockCount == 1 && p.srcStride == 0 && p.dstStride == 0);
-    assert(dst.offset % 256 == 0); // L1 -> L0C must start at a 1024-byte boundary.
-    for (unsigned i = 0; i < p.blockLen * 8u; ++i) dst.at(i) = src.at(i);
+        for (unsigned j = 0; j < p.blockNum * block / sizeof(T); ++j)
+            dst.at(i * (p.blockNum + p.dstGap) * block / sizeof(T) + j) = p.initValue;
 }
 struct Nd2NzParams {
     unsigned ndNum, nValue, dValue, srcNdMatrixStride, srcDValue, dstNzC0Stride, dstNzNStride, dstNzMatrixStride;
@@ -250,6 +263,7 @@ void DataCopy(LocalTensor<T> dst, GlobalTensor<T> src, const DataCopyParams& p)
 template <class T>
 void DataCopy(LocalTensor<T> dst, GlobalTensor<T> src, const Nd2NzParams& p)
 {
+    if (dst.storage.get() == a1Storage) {
     ++aCopies;
     const unsigned slot = unsigned(dst.offset / a1SlotElements);
     // An asynchronous GM write must wait for the preceding MTE1 read.
@@ -257,11 +271,12 @@ void DataCopy(LocalTensor<T> dst, GlobalTensor<T> src, const Nd2NzParams& p)
     a1LastWrite[slot] = ++pipelineClock[0][0];
     ++a1DependencyChecks;
     a1Operations.push_back({'C', slot});
-    assert(p.ndNum == 1 && p.dstNzNStride == 1 && p.dstNzC0Stride == p.nValue);
+    }
+    assert(p.ndNum == 1 && p.dstNzNStride == 1 && p.dstNzC0Stride >= p.nValue);
     unsigned c0 = 32 / sizeof(T);
     for (unsigned m = 0; m < p.nValue; ++m)
         for (unsigned k = 0; k < p.dValue; ++k)
-            dst.at((k / c0) * p.nValue * c0 + m * c0 + k % c0) = src.at(m * p.srcDValue + k);
+            dst.at((k / c0) * p.dstNzC0Stride * c0 + m * c0 + k % c0) = src.at(m * p.srcDValue + k);
 }
 template <class T>
 void LoadData(LocalTensor<T> dst, LocalTensor<T> src, const LoadData2DParams& p)
@@ -284,6 +299,7 @@ template <class T>
 void Mmad(LocalTensor<float> dst, LocalTensor<T> a, LocalTensor<T> b, const MmadParams& p)
 {
     assert(p.m % 16 == 0 && p.n % 16 == 0 && p.k % (32 / sizeof(T)) == 0);
+    if (p.k == 8) { assert((std::is_same<T, float>::value) && !hf32Enabled); }
     unsigned c0 = 32 / sizeof(T);
     for (unsigned m = 0; m < p.m; ++m)
         for (unsigned n = 0; n < p.n; ++n) {

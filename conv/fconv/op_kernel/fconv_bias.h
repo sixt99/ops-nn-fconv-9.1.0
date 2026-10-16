@@ -7,32 +7,54 @@
 #ifndef FCONV_BIAS_H
 #define FCONV_BIAS_H
 
-// One NZ column-fractal: each output-channel bias repeated over 16 positions.
-// This is only 8 KiB for the largest (128-channel) tile, entirely in L1.
+// Conv3DV2's pointwise bias path: an FP32 M x 8 matrix with bias in
+// column zero, multiplied by an 8 x N matrix of ones, initializes L0C.
+// The remaining seven columns are zero, so bias is added exactly once.
 __aicore__ inline void FconvLoadBias(
     const AscendC::GlobalTensor<float>& bias, const AscendC::LocalTensor<float>& tile,
     int64_t channelBase, uint32_t channels)
 {
-    // The previous user may still be copying this L1 tile into L0C.
     AscendC::PipeBarrier<PIPE_ALL>();
-    for (uint32_t row = 0; row < (channels + 15) / 16 * 16; ++row) {
-        AscendC::InitConstValue(tile[row * 16],
-            AscendC::InitConstValueParams<float>{1, 2, 0, row < channels ? bias.GetValue(channelBase + row) : 0.0f});
-    }
+    const uint32_t alignedM = (channels + 15) / 16 * 16;
+    AscendC::InitConstValue(tile,
+        AscendC::InitConstValueParams<float>{1, static_cast<uint16_t>(alignedM), 0, 0.0f});
+    AscendC::PipeBarrier<PIPE_MTE2>();
+    AscendC::Nd2NzParams copy{};
+    copy.ndNum = 1;
+    copy.nValue = channels;
+    copy.dValue = 1;
+    copy.srcDValue = 1;
+    copy.dstNzC0Stride = alignedM;
+    copy.dstNzNStride = 1;
+    copy.dstNzMatrixStride = 1;
+    AscendC::DataCopy(tile, bias[channelBase], copy);
     AscendC::PipeBarrier<PIPE_ALL>();
 }
 
 __aicore__ inline void FconvSeedBias(
     const AscendC::LocalTensor<float>& accumulator, const AscendC::LocalTensor<float>& tile,
-    uint32_t channels, uint32_t columns)
+    const AscendC::LocalTensor<float>& biasA, const AscendC::LocalTensor<float>& biasB,
+    uint32_t channels, uint32_t columns, bool restoreHf32)
 {
-    // Order prior Cube/Fixpipe users before MTE1 overwrites the accumulator.
+    // The caller supplies free L0A/L0B storage. Complete prior users before
+    // borrowing it, and finish this MMAD before convolution loads reuse it.
     AscendC::PipeBarrier<PIPE_ALL>();
-    for (uint32_t column = 0; column < columns; column += 16) {
-        AscendC::DataCopy(accumulator[column * channels], tile,
-            AscendC::DataCopyParams{1, static_cast<uint16_t>(channels * 2), 0, 0},
-            AscendC::DataCopyEnhancedParams{});
-    }
+    AscendC::LoadData2DParams load{};
+    load.repeatTimes = channels / 16;
+    load.srcStride = 1;
+    AscendC::LoadData(biasA, tile, load);
+    AscendC::InitConstValue(biasB,
+        AscendC::InitConstValueParams<float>{1, static_cast<uint16_t>(columns / 16), 0, 1.0f});
     AscendC::PipeBarrier<PIPE_ALL>();
+    // Preserve all FP32 bias mantissa bits, including for FP16/BF16 inputs.
+    AscendC::SetHF32Mode(false);
+    AscendC::MmadParams mm{};
+    mm.m = channels;
+    mm.n = columns;
+    mm.k = 8;
+    mm.cmatrixInitVal = true;
+    AscendC::Mmad(accumulator, biasA, biasB, mm);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::SetHF32Mode(restoreHf32);
 }
 #endif
