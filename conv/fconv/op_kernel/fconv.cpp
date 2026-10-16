@@ -20,6 +20,7 @@
 #include "fconv_input_pack.h"
 #include "fconv_weight_transpose.h"
 #include "fconv_bias.h"
+#include "fconv_bias_epilogue.h"
 #include <type_traits>
 
 using namespace AscendC;
@@ -302,6 +303,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
 
         // AIV work is complete; only AIC allocates cube buffers and runs the convolution.
         if ASCEND_IS_AIC {
+            const bool seedAccumulatorBias = tilingData.hasBias && sizeof(OutputT) != sizeof(float);
             constexpr uint32_t A1_SLOT_COUNT = 3;
             constexpr uint32_t CIN_TILE_SIZE = 128 * sizeof(float) / sizeof(InputT);
             constexpr uint32_t A1_SLOT_ELEMENTS = 128 * CIN_TILE_SIZE;
@@ -310,7 +312,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             constexpr uint32_t BLOCK_COLS = 32 / sizeof(InputT);
             constexpr uint32_t BLOCK_ELEMENTS = BLOCK_ROWS * BLOCK_COLS;
             constexpr int64_t A1_RESERVED_BYTES = A1_SLOT_COUNT * A1_SLOT_ELEMENTS * sizeof(WeightT);
-            const int64_t B1_RESERVED_BYTES = static_cast<int64_t>(l1Bytes) - A1_RESERVED_BYTES - (tilingData.hasBias ? 4096 : 0);
+            const int64_t B1_RESERVED_BYTES = static_cast<int64_t>(l1Bytes) - A1_RESERVED_BYTES - (seedAccumulatorBias ? 4096 : 0);
 
             const int64_t coutSize = Cout < 128 ? Cout : 128;
             const int64_t cinSize = Cin < CIN_TILE_SIZE ? Cin : CIN_TILE_SIZE;
@@ -347,7 +349,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
 
             AscendC::TBuf<AscendC::TPosition::A1> biasBuffer;
             AscendC::LocalTensor<float> biasTile;
-            if (tilingData.hasBias) {
+            if (seedAccumulatorBias) {
                 pipe.InitBuffer(biasBuffer, 4096);
                 biasTile = biasBuffer.Get<float>();
             }
@@ -504,7 +506,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                             const int64_t coutBase = coutBlock * coutSize;
                             const int64_t coutNow = coutBase + coutSize <= Cout ? coutSize : Cout - coutBase;
                             const uint16_t M = static_cast<uint16_t>(coutNow);
-                            if (tilingData.hasBias && cinBlock == 0) {
+                            if (seedAccumulatorBias && cinBlock == 0) {
                                 FconvLoadBias(biasGm, biasTile, coutBase, M);
                             }
                             const uint16_t K = static_cast<uint16_t>(cinNow);
@@ -729,7 +731,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                                                                                             OUTPUT_TILE_SIZE);
                                             // Exactly one partial result owns each output's bias:
                                             // Cin block 0 and the kd=kh=0 contribution.
-                                            const bool seedBias = tilingData.hasBias && cinBlock == 0 && kd == 0 && kh == 0;
+                                            const bool seedBias = seedAccumulatorBias && cinBlock == 0 && kd == 0 && kh == 0;
                                             AscendC::MmadParams mm{};
                                             mm.m = M;
                                             mm.n = N;
@@ -1023,6 +1025,17 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             pipe.ReleaseEventID<AscendC::HardEvent::FIX_S>(fixDone);
             if constexpr (sizeof(InputT) == sizeof(float)) {
                 AscendC::SetHF32Mode(false);
+            }
+        }
+        // Broadcast bias after every AIC has completed its atomic reductions.
+        if constexpr (sizeof(OutputT) == sizeof(float)) {
+            if (tilingData.hasBias) {
+                AscendC::SyncAll<false>();
+                if ASCEND_IS_AIV {
+                    pipe.Reset();
+                    FconvAddBiasAtEnd(pipe, outputGm, biasGm, Cout, gemmN,
+                        AscendC::GetBlockIdx(), AscendC::GetBlockNum() * AscendC::GetSubBlockNum());
+                }
             }
         }
     }

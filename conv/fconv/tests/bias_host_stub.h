@@ -44,14 +44,14 @@ struct A1Operation { char kind; unsigned slot; };
 inline std::vector<A1Operation> a1Operations;
 inline int64_t GetBlockIdx() { return workerId; }
 inline int64_t GetBlockNum() { return blocks; }
-enum class TPosition { GM, A1, B1, A2, B2, CO1 };
+enum class TPosition { GM, A1, B1, A2, B2, CO1, VECIN };
 enum class Hardware { L0A, L0B, L0C };
-enum class HardEvent { MTE2_MTE1, MTE1_MTE2, MTE1_M, M_MTE1, M_FIX, FIX_M, FIX_S, M_S };
+enum class HardEvent { MTE2_MTE1, MTE1_MTE2, MTE1_M, M_MTE1, M_FIX, FIX_M, FIX_S, M_S, MTE2_V, V_MTE3, MTE3_MTE2, MTE3_S };
 using TEventID = unsigned;
-inline unsigned tokens[8][16]{}, allocated[8]{};
+inline unsigned tokens[12][16]{}, allocated[12]{};
 // Logical clocks model cross-pipeline ordering without treating C++ issue
 // order as completion order. Track MTE2, MTE1, Cube and Scalar independently.
-inline unsigned pipelineClock[4][4]{}, eventClock[8][16][4]{};
+inline unsigned pipelineClock[4][4]{}, eventClock[12][16][4]{};
 inline unsigned a1LastRead[3]{}, a1LastWrite[3]{};
 inline unsigned a1DependencyChecks = 0;
 template <HardEvent E>
@@ -297,6 +297,20 @@ void DataCopy(LocalTensor<T> dst, GlobalTensor<T> src, const Nd2NzParams& p)
     for (unsigned m = 0; m < p.nValue; ++m)
         for (unsigned k = 0; k < p.dValue; ++k)
             dst.at((k / c0) * p.dstNzC0Stride * c0 + m * c0 + k % c0) = src.at(m * p.srcDValue + k);
+}
+inline void DataCopy(LocalTensor<float> dst, GlobalTensor<float> src, uint32_t count)
+{
+    assert(count % 8 == 0 && count <= 4096);
+    for (unsigned i = 0; i < count; ++i) dst.at(i) = src.at(i);
+}
+inline void DataCopy(GlobalTensor<float> dst, LocalTensor<float> src, uint32_t count)
+{
+    assert(count % 8 == 0 && count <= 4096);
+    for (unsigned i = 0; i < count; ++i) dst.at(i) = src.at(i);
+}
+inline void Adds(LocalTensor<float> dst, LocalTensor<float> src, float bias, uint32_t count)
+{
+    for (unsigned i = 0; i < count; ++i) dst.at(i) = src.at(i) + bias;
 }
 template <class T>
 void LoadData(LocalTensor<T> dst, LocalTensor<T> src, const LoadData2DParams& p)

@@ -11,7 +11,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 source = (root / 'op_kernel/fconv.cpp').read_text()
 helpers = source[source.index('// Load one flattened'):source.index('template <uint32_t schMode>')]
-body = source[source.index('            constexpr uint32_t A1_SLOT_COUNT'):source.rindex('\n        }\n    }\n}')]
+body = source[source.index('            const bool seedAccumulatorBias'):source.index('\n        }\n        // Broadcast bias after')]
 wrapper = r'''
 template<class InputT, class OutputT> void runDirect(
     int64_t Cin,int64_t Cout,int64_t Din,int64_t Hin,int64_t Win,uint64_t l1Bytes,
@@ -33,7 +33,7 @@ void check(int cin,int cout,int din,int hin,int wout,int slab,int cores,bool bia
     int win=wout+2, dout=din-2,hout=hin-2;
     unsigned c0=32/sizeof(T),cinSize=std::min(cin,int(512/sizeof(T)));
     unsigned stride=(slab*win+15)/16*16;
-    uint64_t l1Bytes=(biased?4096:0)+3*128*512+cinSize*stride*sizeof(T);
+    uint64_t l1Bytes=(biased && sizeof(Out)!=sizeof(float)?4096:0)+3*128*512+cinSize*stride*sizeof(T);
     std::vector<T> input(size_t(cin)*din*hin*win),packed(input.size()),weights(size_t(27)*cout*cin);
     std::vector<Out> output(size_t(cout)*dout*hout*wout,Out(0));
     std::vector<float> bias(biased?cout:0);
@@ -55,11 +55,22 @@ void check(int cin,int cout,int din,int hin,int wout,int slab,int cores,bool bia
         for(auto& family:AscendC::tokens) for(unsigned token:family) assert(token==0);
         assert(!AscendC::atomic);
     }
+    if constexpr (sizeof(Out) == sizeof(float)) {
+        if (biased) {
+            for(int worker=0;worker<cores*2;++worker) {
+                AscendC::TPipe epiloguePipe;
+                AscendC::GlobalTensor<float> outGm{output.data(),output.size()};
+                AscendC::GlobalTensor<float> biasGm{bias.data(),bias.size()};
+                FconvAddBiasAtEnd(epiloguePipe,outGm,biasGm,cout,dout*hout*wout,worker,cores*2);
+            }
+        }
+    }
     for(int m=0;m<cout;++m) for(int d=0;d<dout;++d) for(int h=0;h<hout;++h) for(int w=0;w<wout;++w) {
-        float expected=biased?bias[m]:0;
+        float expected=biased && sizeof(Out)!=sizeof(float)?bias[m]:0;
         for(int c=0;c<cin;++c) for(int kd=0;kd<3;++kd) for(int kh=0;kh<3;++kh) for(int kw=0;kw<3;++kw)
             expected+=float(input[((size_t(c)*din+d+kd)*hin+h+kh)*win+w+kw])*
                       float(weights[(size_t((kd*3+kh)*3+kw)*cout+m)*cin+c]);
+        if (biased && sizeof(Out)==sizeof(float)) expected += bias[m];
         float actual=float(output[((size_t(m)*dout+d)*hout+h)*wout+w]);
         if(actual!=float(Out(expected))) {
             std::cerr<<"FAIL bias="<<biased<<" cin/cout="<<cin<<"/"<<cout<<" slab="<<slab
@@ -79,13 +90,33 @@ int main() {
         check<half,half>(288,144,3,3,16,slab,3,bias,true);
         check<bfloat16_t,bfloat16_t>(288,144,3,3,16,slab,3,bias,true);
     }
+    // Exercise the real epilogue across full/tail chunks and the measured
+    // spatial plane size, with more workers than tasks as well as many tasks.
+    for(int workers:{1,3,40}) for(int spatial:{16,48,4096,4112,92160}) {
+        const int channels=17;
+        std::vector<float> output(channels*spatial), expected(output.size()), bias(channels);
+        for(int c=0;c<channels;++c) bias[c]=1.000123f+float(c)*0.000017f;
+        for(size_t i=0;i<output.size();++i) {
+            output[i]=float(int(i%97)-48)/8;
+            expected[i]=output[i]+bias[i/spatial];
+        }
+        for(int worker=0;worker<workers;++worker) {
+            AscendC::TPipe p;
+            AscendC::GlobalTensor<float> outGm{output.data(),output.size()};
+            AscendC::GlobalTensor<float> biasGm{bias.data(),bias.size()};
+            FconvAddBiasAtEnd(p,outGm,biasGm,channels,spatial,worker,workers);
+        }
+        assert(output==expected);
+        for(auto& family:AscendC::tokens) for(unsigned token:family) assert(token==0);
+    }
+    std::cout<<"PASS: 15 broadcast epilogue cases, chunk tails, 92160-position planes, and 1/3/40 workers\n";
     std::cout<<"PASS: 64 actual main direct-branch cases, with/without bias, split reductions, slabs, tails and multicore coverage\n";
 }
 '''
 with tempfile.TemporaryDirectory(prefix='fconv_bias_direct_') as tmp:
     path = Path(tmp)
     (path/'test.cpp').write_text((root/'tests/bias_host_stub.h').read_text() +
-        (root/'op_kernel/fconv_bias.h').read_text() + helpers + wrapper + body + '\n}\n' + main)
+        (root/'op_kernel/fconv_bias.h').read_text() + (root/'op_kernel/fconv_bias_epilogue.h').read_text() + helpers + wrapper + body + '\n}\n' + main)
     subprocess.run(['g++','-std=c++17','-O1','-Wall','-Wextra','-fsanitize=address,undefined',
                     '-fno-omit-frame-pointer',str(path/'test.cpp'),'-o',str(path/'test')],check=True)
     subprocess.run([str(path/'test')],check=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'},timeout=180)
