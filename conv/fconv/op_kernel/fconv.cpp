@@ -30,11 +30,11 @@ using namespace AscendC;
 // exceed the 16-bit MTE2 instruction limit. Unit flags reduce synchronization
 // overhead without changing the matrix layout or numerical operation.
 constexpr static auto FCONV_POINTWISE_MM_CFG = GetMDLConfig(true, false, 0, false, false, false, true);
-constexpr static auto FCONV_BIAS_MM_CFG = [] {
-    auto config = GetNormalConfig(true);
-    config.enUnitFlag = false; // Caller explicitly synchronizes L0C initialization and writeback.
-    return config;
-}();
+// Pass enUnitFlag=false directly, as in the SDK's CO1-output example.
+// An unannotated lambda would be a host function calling device-only APIs.
+constexpr static auto FCONV_BIAS_MM_CFG = GetNormalConfig(
+    true, false, false, BatchMode::BATCH_LESS_THAN_L1, true,
+    IterateOrder::UNDEF, ScheduleType::INNER_PRODUCT, false);
 
 // Load one flattened Hout x Wout tile into L0B. Each iteration moves one
 // C0 x 16 B fractal. Wout and tile boundaries are 16-element aligned,

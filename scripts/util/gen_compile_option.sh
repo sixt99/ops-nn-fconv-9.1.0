@@ -185,12 +185,14 @@ main() {
 
     if [ -z "$compile_options" ]; then
       compile_options=$(echo "$json_line" | awk '
-      match($0, /"compile_options"[[:space:]]*:[[:space:]]*(\{[^}]*\})/, arr) {
-        print arr[1]
+      match($0, /"compile_options"[[:space:]]*:[[:space:]]*\{[^}]*\}/) {
+        value = substr($0, RSTART, RLENGTH)
+        sub(/^"compile_options"[[:space:]]*:[[:space:]]*/, "", value)
+        print value
       }')
     fi
 
-    call_write_scripts "$op_type" "$soc_version_lower" "$auto_sync" "$compile_options"
+    call_write_scripts "$op_type" "$soc_version_lower" "$auto_sync" "$compile_options" || return $?
   done
   exit 0
 }
