@@ -12,6 +12,25 @@ root = Path(__file__).resolve().parents[1]
 source = (root / 'op_kernel/fconv.cpp').read_text()
 helpers = source[source.index('// Load one flattened'):source.index('template <uint32_t schMode>')]
 body = source[source.index('            const bool seedAccumulatorBias'):source.index('\n        }\n        // Broadcast bias after')]
+# Keep the epilogue call in non-template functions, like the real entry point.
+# A templated host wrapper would hide invalid calls in discarded branches.
+epilogue_start = source.index('                    pipe.Reset();', source.index('// Broadcast bias after'))
+epilogue_start = source.index('\n', epilogue_start) + 1
+epilogue_end = source.index('GetSubBlockNum());', epilogue_start) + len('GetSubBlockNum());')
+epilogue_call = source[epilogue_start:epilogue_end].replace('AscendC::GetSubBlockNum()', '2')
+epilogue_compile_checks = ''
+for dtype in ('float', 'half', 'bfloat16_t'):
+    epilogue_compile_checks += f'''
+void checkEpilogueCall_{dtype}(void* y, int64_t Cout, int64_t gemmN) {{
+    using OutputT = {dtype};
+    AscendC::TPipe pipe;
+    AscendC::GlobalTensor<OutputT> outputGm;
+    AscendC::GlobalTensor<float> biasGm;
+    if constexpr (sizeof(OutputT) == sizeof(float)) {{
+{epilogue_call}
+    }}
+}}
+'''
 wrapper = r'''
 template<class InputT, class OutputT> void runDirect(
     int64_t Cin,int64_t Cout,int64_t Din,int64_t Hin,int64_t Win,uint64_t l1Bytes,
@@ -116,7 +135,8 @@ int main() {
 with tempfile.TemporaryDirectory(prefix='fconv_bias_direct_') as tmp:
     path = Path(tmp)
     (path/'test.cpp').write_text((root/'tests/bias_host_stub.h').read_text() +
-        (root/'op_kernel/fconv_bias.h').read_text() + (root/'op_kernel/fconv_bias_epilogue.h').read_text() + helpers + wrapper + body + '\n}\n' + main)
+        (root/'op_kernel/fconv_bias.h').read_text() + (root/'op_kernel/fconv_bias_epilogue.h').read_text() +
+        epilogue_compile_checks + helpers + wrapper + body + '\n}\n' + main)
     subprocess.run(['g++','-std=c++17','-O1','-Wall','-Wextra','-fsanitize=address,undefined',
                     '-fno-omit-frame-pointer',str(path/'test.cpp'),'-o',str(path/'test')],check=True)
     subprocess.run([str(path/'test')],check=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'},timeout=180)

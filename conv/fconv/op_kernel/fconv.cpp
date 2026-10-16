@@ -1033,7 +1033,11 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                 AscendC::SyncAll<false>();
                 if ASCEND_IS_AIV {
                     pipe.Reset();
-                    FconvAddBiasAtEnd(pipe, outputGm, biasGm, Cout, gemmN,
+                    // This kernel is not a template: discarded branches must
+                    // still type-check in FP16/BF16 builds. Only FP32 executes here.
+                    AscendC::GlobalTensor<float> biasOutputGm;
+                    biasOutputGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(y), Cout * gemmN);
+                    FconvAddBiasAtEnd(pipe, biasOutputGm, biasGm, Cout, gemmN,
                         AscendC::GetBlockIdx(), AscendC::GetBlockNum() * AscendC::GetSubBlockNum());
                 }
             }
