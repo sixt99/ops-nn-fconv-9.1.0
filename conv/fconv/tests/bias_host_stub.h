@@ -46,12 +46,12 @@ inline int64_t GetBlockIdx() { return workerId; }
 inline int64_t GetBlockNum() { return blocks; }
 enum class TPosition { GM, A1, B1, A2, B2, CO1 };
 enum class Hardware { L0A, L0B, L0C };
-enum class HardEvent { MTE2_MTE1, MTE1_MTE2, MTE1_M, M_MTE1, M_FIX, FIX_M, FIX_S };
+enum class HardEvent { MTE2_MTE1, MTE1_MTE2, MTE1_M, M_MTE1, M_FIX, FIX_M, FIX_S, M_S };
 using TEventID = unsigned;
-inline unsigned tokens[7][16]{}, allocated[7]{};
+inline unsigned tokens[8][16]{}, allocated[8]{};
 // Logical clocks model cross-pipeline ordering without treating C++ issue
-// order as completion order. Track MTE2, MTE1 and Cube independently.
-inline unsigned pipelineClock[3][3]{}, eventClock[7][16][3]{};
+// order as completion order. Track MTE2, MTE1, Cube and Scalar independently.
+inline unsigned pipelineClock[4][4]{}, eventClock[8][16][4]{};
 inline unsigned a1LastRead[3]{}, a1LastWrite[3]{};
 inline unsigned a1DependencyChecks = 0;
 template <HardEvent E>
@@ -59,7 +59,7 @@ constexpr int eventSource()
 {
     if constexpr (E == HardEvent::MTE2_MTE1) return 0;
     if constexpr (E == HardEvent::MTE1_MTE2 || E == HardEvent::MTE1_M) return 1;
-    if constexpr (E == HardEvent::M_MTE1) return 2;
+    if constexpr (E == HardEvent::M_MTE1 || E == HardEvent::M_S) return 2;
     return -1;
 }
 template <HardEvent E>
@@ -68,6 +68,7 @@ constexpr int eventDestination()
     if constexpr (E == HardEvent::MTE1_MTE2) return 0;
     if constexpr (E == HardEvent::MTE2_MTE1 || E == HardEvent::M_MTE1) return 1;
     if constexpr (E == HardEvent::MTE1_M) return 2;
+    if constexpr (E == HardEvent::M_S) return 3;
     return -1;
 }
 template <HardEvent E>
@@ -79,7 +80,7 @@ void SetFlag(unsigned id)
     constexpr int source = eventSource<E>();
     if constexpr (source >= 0) {
         ++pipelineClock[source][source];
-        std::copy(pipelineClock[source], pipelineClock[source] + 3, eventClock[int(E)][id]);
+        std::copy(pipelineClock[source], pipelineClock[source] + 4, eventClock[int(E)][id]);
     }
 }
 template <HardEvent E>
@@ -90,7 +91,7 @@ void WaitFlag(unsigned id)
     --t;
     constexpr int destination = eventDestination<E>();
     if constexpr (destination >= 0) {
-        for (int p = 0; p < 3; ++p)
+        for (int p = 0; p < 4; ++p)
             pipelineClock[destination][p] =
                 std::max(pipelineClock[destination][p], eventClock[int(E)][id][p]);
     }
@@ -99,15 +100,22 @@ template <int P>
 void PipeBarrier()
 {
     if constexpr (P == PIPE_ALL) {
-        for (unsigned j = 0; j < 3; ++j) {
+        for (unsigned j = 0; j < 4; ++j) {
             unsigned latest = 0;
-            for (unsigned i = 0; i < 3; ++i) latest = std::max(latest, pipelineClock[i][j]);
-            for (unsigned i = 0; i < 3; ++i) pipelineClock[i][j] = latest;
+            for (unsigned i = 0; i < 4; ++i) latest = std::max(latest, pipelineClock[i][j]);
+            for (unsigned i = 0; i < 4; ++i) pipelineClock[i][j] = latest;
         }
     }
 }
-inline bool hf32Enabled = false;
-inline void SetHF32Mode(bool enabled) { hf32Enabled = enabled; }
+inline bool hf32Enabled = false, biasInFlight = false;
+inline void SetHF32Mode(bool enabled)
+{
+    if (biasInFlight) {
+        assert(pipelineClock[3][2] >= pipelineClock[2][2]);
+        biasInFlight = false;
+    }
+    hf32Enabled = enabled;
+}
 template <class T>
 void SetAtomicAdd()
 {
@@ -201,6 +209,13 @@ struct TPipe {
         return id;
     }
     template <HardEvent E>
+    unsigned FetchEventID()
+    {
+        unsigned id = allocated[int(E)];
+        assert(id < 8 && tokens[int(E)][id] == 0);
+        return id;
+    }
+    template <HardEvent E>
     void ReleaseEventID(unsigned id)
     {
         assert(!tokens[int(E)][id]);
@@ -224,6 +239,11 @@ template <class T> struct InitConstValueParams {
     T initValue;
 };
 template <class T> void InitConstValue(LocalTensor<T> dst, InitConstValueParams<T> p) {
+    if (dst.position == TPosition::A2 || dst.position == TPosition::B2) {
+        // Scalar must have observed the last Cube user before scratch reuse.
+        assert(pipelineClock[3][2] >= pipelineClock[2][2]);
+        ++pipelineClock[1][1];
+    }
     unsigned block = (dst.position == TPosition::A2 || dst.position == TPosition::B2) ? 512 : 32;
     for (unsigned i = 0; i < p.repeatTimes; ++i)
         for (unsigned j = 0; j < p.blockNum * block / sizeof(T); ++j)
@@ -281,6 +301,7 @@ void DataCopy(LocalTensor<T> dst, GlobalTensor<T> src, const Nd2NzParams& p)
 template <class T>
 void LoadData(LocalTensor<T> dst, LocalTensor<T> src, const LoadData2DParams& p)
 {
+    ++pipelineClock[1][1];
     if (src.storage.get() == a1Storage) {
         const unsigned slot = unsigned(src.offset / a1SlotElements);
         // C++ issue order alone cannot make an MTE2 write visible to MTE1.
@@ -299,7 +320,13 @@ template <class T>
 void Mmad(LocalTensor<float> dst, LocalTensor<T> a, LocalTensor<T> b, const MmadParams& p)
 {
     assert(p.m % 16 == 0 && p.n % 16 == 0 && p.k % (32 / sizeof(T)) == 0);
-    if (p.k == 8) { assert((std::is_same<T, float>::value) && !hf32Enabled); }
+    if (p.k == 8) {
+        assert((std::is_same<T, float>::value) && !hf32Enabled);
+        assert(pipelineClock[2][1] >= pipelineClock[1][1]);
+        assert(pipelineClock[3][2] >= pipelineClock[2][2]);
+        biasInFlight = true;
+    }
+    ++pipelineClock[2][2];
     unsigned c0 = 32 / sizeof(T);
     for (unsigned m = 0; m < p.m; ++m)
         for (unsigned n = 0; n < p.n; ++n) {

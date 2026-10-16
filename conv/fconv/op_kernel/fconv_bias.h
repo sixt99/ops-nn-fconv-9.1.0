@@ -32,20 +32,25 @@ __aicore__ inline void FconvLoadBias(
 }
 
 __aicore__ inline void FconvSeedBias(
-    const AscendC::LocalTensor<float>& accumulator, const AscendC::LocalTensor<float>& tile,
+    AscendC::TPipe& pipe, const AscendC::LocalTensor<float>& accumulator, const AscendC::LocalTensor<float>& tile,
     const AscendC::LocalTensor<float>& biasA, const AscendC::LocalTensor<float>& biasB,
     uint32_t channels, uint32_t columns, bool restoreHf32)
 {
-    // The caller supplies free L0A/L0B storage. Complete prior users before
-    // borrowing it, and finish this MMAD before convolution loads reuse it.
-    AscendC::PipeBarrier<PIPE_ALL>();
+    // Fetch unused event IDs; every set/wait is consumed within this call.
+    const auto cubeDone = pipe.FetchEventID<AscendC::HardEvent::M_S>();
+    const auto operandsReady = pipe.FetchEventID<AscendC::HardEvent::MTE1_M>();
+    // The caller orders the previous Fixpipe user before Cube. Wait for Cube
+    // before borrowing its L0 operands or changing the scalar HF32 control.
+    AscendC::SetFlag<AscendC::HardEvent::M_S>(cubeDone);
+    AscendC::WaitFlag<AscendC::HardEvent::M_S>(cubeDone);
     AscendC::LoadData2DParams load{};
     load.repeatTimes = channels / 16;
     load.srcStride = 1;
     AscendC::LoadData(biasA, tile, load);
     AscendC::InitConstValue(biasB,
         AscendC::InitConstValueParams<float>{1, static_cast<uint16_t>(columns / 16), 0, 1.0f});
-    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(operandsReady);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(operandsReady);
     // Preserve all FP32 bias mantissa bits, including for FP16/BF16 inputs.
     AscendC::SetHF32Mode(false);
     AscendC::MmadParams mm{};
@@ -54,7 +59,10 @@ __aicore__ inline void FconvSeedBias(
     mm.k = 8;
     mm.cmatrixInitVal = true;
     AscendC::Mmad(accumulator, biasA, biasB, mm);
-    AscendC::PipeBarrier<PIPE_ALL>();
+    // Only Cube must finish before restoring HF32 and reusing L0A/L0B.
+    // MTE2 and unrelated Fixpipe work can continue throughout initialization.
+    AscendC::SetFlag<AscendC::HardEvent::M_S>(cubeDone);
+    AscendC::WaitFlag<AscendC::HardEvent::M_S>(cubeDone);
     AscendC::SetHF32Mode(restoreHf32);
 }
 #endif

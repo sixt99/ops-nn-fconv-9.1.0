@@ -33,7 +33,7 @@ void check(int cin,int cout,int din,int hin,int wout,int slab,int cores,bool bia
     int win=wout+2, dout=din-2,hout=hin-2;
     unsigned c0=32/sizeof(T),cinSize=std::min(cin,int(512/sizeof(T)));
     unsigned stride=(slab*win+15)/16*16;
-    uint64_t l1Bytes=(biased?8192:0)+3*128*512+cinSize*stride*sizeof(T);
+    uint64_t l1Bytes=(biased?4096:0)+3*128*512+cinSize*stride*sizeof(T);
     std::vector<T> input(size_t(cin)*din*hin*win),packed(input.size()),weights(size_t(27)*cout*cin);
     std::vector<Out> output(size_t(cout)*dout*hout*wout,Out(0));
     std::vector<float> bias(biased?cout:0);

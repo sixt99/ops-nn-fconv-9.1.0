@@ -247,7 +247,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                         tilingData.l0cBytes % 2048 != 0 ||
                         tileM * tileN * sizeof(float) > tilingData.l0cBytes / 2 ||
                         tilingData.l1Bytes < 3u * 128u * (128u * sizeof(float) / elementBytes) * elementBytes +
-                            (tilingData.hasBias ? 8192u : 0u) +
+                            (tilingData.hasBias ? 4096u : 0u) +
                             tileK * ((static_cast<uint64_t>(tilingData.Win) + 15u) / 16u * 16u) * elementBytes,
                     OP_LOGE(context->GetNodeName(), "Fconv mode 3 tiles do not fit the reported L1/L0 capacities."),
                     return ge::GRAPH_FAILED);
@@ -336,7 +336,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
         mmTilingApi.SetSingleShape(baseM, baseN, k);
         mmTilingApi.SetFixSplit(baseM, baseN);
         mmTilingApi.EnableBias(false); // We seed the M-axis bias in user-managed L0C.
-        mmTilingApi.SetBufferSpace(static_cast<int64_t>(tilingData.l1Bytes) - 8192, -1, -1);
+        mmTilingApi.SetBufferSpace(static_cast<int64_t>(tilingData.l1Bytes) - 4096, -1, -1);
         OP_CHECK_IF(mmTilingApi.GetTiling(tilingData.mmTiling) == -1 ||
                         tilingData.mmTiling.baseM != baseM || tilingData.mmTiling.baseN != baseN ||
                         tilingData.mmTiling.singleCoreM != baseM || tilingData.mmTiling.singleCoreN != baseN,

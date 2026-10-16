@@ -94,3 +94,19 @@ with tempfile.TemporaryDirectory(prefix='fconv_bias_pointwise_') as tmp:
     subprocess.run(['g++','-std=c++17','-O1','-Wall','-Wextra','-fsanitize=address,undefined',
                     '-fno-omit-frame-pointer',str(path/'test.cpp'),'-o',str(path/'test')],check=True)
     subprocess.run([str(path/'test')], check=True, env={**os.environ, 'ASAN_OPTIONS':'detect_leaks=0'}, timeout=90)
+
+    # Missing synchronization must be detected by the pipeline model, even
+    # though the host executes memory accesses in C++ issue order.
+    helper = (root/'op_kernel/fconv_bias.h').read_text()
+    wait = '    AscendC::WaitFlag<AscendC::HardEvent::M_S>(cubeDone);'
+    mutations = [
+        helper.replace(wait, '', 1),
+        helper.replace('    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(operandsReady);', '', 1),
+        helper[:helper.rindex(wait)] + helper[helper.rindex(wait):].replace(wait, '', 1),
+    ]
+    for modified in mutations:
+        (path/'test.cpp').write_text(stub + modified + model + body + '\n}\n' + main)
+        subprocess.run(['g++','-std=c++17','-O1',str(path/'test.cpp'),'-o',str(path/'test')],check=True)
+        result = subprocess.run([str(path/'test')], capture_output=True, text=True, timeout=90)
+        assert result.returncode != 0 and 'Assertion' in result.stderr, result.stdout + result.stderr
+    print('PASS: pipeline model rejects missing scratch, operand-ready, and HF32-restore waits')

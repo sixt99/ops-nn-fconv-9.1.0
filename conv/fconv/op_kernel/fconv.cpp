@@ -96,7 +96,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             // One base tile per call permits accumulation into caller-owned L0C.
             AscendC::TPipe biasPipe;
             AscendC::TBuf<AscendC::TPosition::A1> biasBuffer;
-            biasPipe.InitBuffer(biasBuffer, 8192);
+            biasPipe.InitBuffer(biasBuffer, 4096);
             auto biasTile = biasBuffer.Get<float>();
             AscendC::LocalMemAllocator<AscendC::Hardware::L0C> cAllocator;
             auto cTile = cAllocator.Alloc<AscendC::TPosition::CO1, float>(mmTiling->baseM * mmTiling->baseN);
@@ -131,7 +131,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                     FconvLoadBias(biasGm, biasTile, mOffset, currentM);
                     loadedBiasOffset = mOffset;
                 }
-                FconvSeedBias(cTile, biasTile, biasA, biasB, alignedM, (currentN + 15) / 16 * 16,
+                FconvSeedBias(biasPipe, cTile, biasTile, biasA, biasB, alignedM, (currentN + 15) / 16 * 16,
                     sizeof(InputT) == sizeof(float));
                 mm.SetOrgShape(mmTiling->M, mmTiling->N, mmTiling->Ka, mmTiling->Kb);
                 mm.SetTail(currentM, currentN);
@@ -310,7 +310,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             constexpr uint32_t BLOCK_COLS = 32 / sizeof(InputT);
             constexpr uint32_t BLOCK_ELEMENTS = BLOCK_ROWS * BLOCK_COLS;
             constexpr int64_t A1_RESERVED_BYTES = A1_SLOT_COUNT * A1_SLOT_ELEMENTS * sizeof(WeightT);
-            const int64_t B1_RESERVED_BYTES = static_cast<int64_t>(l1Bytes) - A1_RESERVED_BYTES - (tilingData.hasBias ? 8192 : 0);
+            const int64_t B1_RESERVED_BYTES = static_cast<int64_t>(l1Bytes) - A1_RESERVED_BYTES - (tilingData.hasBias ? 4096 : 0);
 
             const int64_t coutSize = Cout < 128 ? Cout : 128;
             const int64_t cinSize = Cin < CIN_TILE_SIZE ? Cin : CIN_TILE_SIZE;
@@ -348,7 +348,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             AscendC::TBuf<AscendC::TPosition::A1> biasBuffer;
             AscendC::LocalTensor<float> biasTile;
             if (tilingData.hasBias) {
-                pipe.InitBuffer(biasBuffer, 8192);
+                pipe.InitBuffer(biasBuffer, 4096);
                 biasTile = biasBuffer.Get<float>();
             }
 
@@ -746,7 +746,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                                                         if (seedBias) {
                                                             // Half 0 already holds this tile's operands. Half 1 is
                                                             // free here; the following prefetch reloads it before use.
-                                                            FconvSeedBias(cLocal[cHalf * cHalfElements], biasTile,
+                                                            FconvSeedBias(pipe, cLocal[cHalf * cHalfElements], biasTile,
                                                                 a2Local[M * halfK].template ReinterpretCast<float>(),
                                                                 b2Local[bSlotElements].template ReinterpretCast<float>(),
                                                                 M, N, sizeof(InputT) == sizeof(float));
