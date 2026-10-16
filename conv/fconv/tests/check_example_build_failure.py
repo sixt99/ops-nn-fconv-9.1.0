@@ -22,7 +22,19 @@ with tempfile.TemporaryDirectory(prefix='fconv_build_failure_') as tmp:
                 lib.unlink()
             script = '''set -e
 usage() { return 1; }
-g++() { return 42; }
+g++() {
+  if [[ "$EXAMPLE_MODE" == eager && "$PKG_MODE" == cust ]]; then
+    case " $* " in
+      *" -lcust_opapi -lopapi_nn "*) ;;
+      *) return 43 ;;
+    esac
+    case " $* " in
+      *" -L $EAGER_LIBRARY_OPP_PATH "*) ;;
+      *) return 44 ;;
+    esac
+  fi
+  return 42
+}
 '''+function+'''
 BUILD_PATH="$1"
 EAGER_LIBRARY_PATH="$1"
