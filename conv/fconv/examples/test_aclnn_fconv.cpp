@@ -204,7 +204,7 @@ int executeBaselineConvolution(
 template <typename T>
 int aclnnFconvTest(
     std::vector<int64_t> shapeInput, std::vector<int64_t> shapeWeight, std::vector<int64_t> shapeResult,
-    aclrtStream& stream, aclDataType dataType, bool useBias)
+    aclrtStream& stream, aclDataType dataType, bool useBias, bool matchingBias)
 {
     aclError ret = ACL_SUCCESS;
     // [SIXTE]
@@ -274,10 +274,14 @@ int aclnnFconvTest(
     std::unique_ptr<void, aclError (*)(void*)> deviceDataGoldenPtr(deviceDataGolden, aclrtFree);
     CHECK_RET(ret == ACL_SUCCESS, return ret);
 
-    // Use one FP32 channel-bias vector for both implementations, including
-    // FP16/BF16 activations. Values are exactly representable in all three dtypes.
+    // Bias values are exactly representable in all three dtypes. The native
+    // reference uses FP32 bias, including for BF16 input on 910B.
     void* deviceBias = nullptr;
     aclTensor* bias = nullptr;
+    aclTensor* referenceBias = nullptr;
+    void* deviceReferenceBias = nullptr;
+    std::unique_ptr<void, aclError (*)(void*)> deviceReferenceBiasPtr(nullptr, aclrtFree);
+    std::unique_ptr<aclTensor, aclnnStatus (*)(const aclTensor*)> referenceBiasTensorPtr(nullptr, aclDestroyTensor);
     std::unique_ptr<void, aclError (*)(void*)> deviceBiasPtr(nullptr, aclrtFree);
     std::unique_ptr<aclTensor, aclnnStatus (*)(const aclTensor*)> biasTensorPtr(nullptr, aclDestroyTensor);
     if (useBias) {
@@ -285,10 +289,26 @@ int aclnnFconvTest(
         for (size_t channel = 0; channel < biasData.size(); ++channel) {
             biasData[channel] = (static_cast<int>(channel % 17) - 8) / 8.0f;
         }
-        ret = CreateAclTensor(biasData, {shapeWeight[0]}, &deviceBias, ACL_FLOAT, &bias, ACL_FORMAT_ND);
+        if (matchingBias && dataType != ACL_FLOAT) {
+            std::vector<T> typedBias(biasData.size());
+            for (size_t channel = 0; channel < biasData.size(); ++channel) {
+                typedBias[channel] = EncodeValue<T>(biasData[channel], dataType);
+            }
+            ret = CreateAclTensor(typedBias, {shapeWeight[0]}, &deviceBias, dataType, &bias, ACL_FORMAT_ND);
+        } else {
+            ret = CreateAclTensor(biasData, {shapeWeight[0]}, &deviceBias, ACL_FLOAT, &bias, ACL_FORMAT_ND);
+        }
         deviceBiasPtr.reset(deviceBias);
         biasTensorPtr.reset(bias);
         CHECK_RET(ret == ACL_SUCCESS, return ret);
+        referenceBias = bias;
+        if (matchingBias && dataType != ACL_FLOAT) {
+            ret = CreateAclTensor(biasData, {shapeWeight[0]}, &deviceReferenceBias, ACL_FLOAT,
+                                  &referenceBias, ACL_FORMAT_ND);
+            deviceReferenceBiasPtr.reset(deviceReferenceBias);
+            referenceBiasTensorPtr.reset(referenceBias);
+            CHECK_RET(ret == ACL_SUCCESS, return ret);
+        }
     }
 
     // Strides, Pads, OutPads, and Dilations (simplest case by default)
@@ -385,7 +405,7 @@ int aclnnFconvTest(
             // ---- Correctness check against standard Convolution ----
             float baselineElapsedMs = 0.0f;
             ret = executeBaselineConvolution(
-                input, weight, bias, golden, strides, pads, dilations, outPads, shapeResult, stream, dataType,
+                input, weight, referenceBias, golden, strides, pads, dilations, outPads, shapeResult, stream, dataType,
                 &baselineElapsedMs);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("executeBaselineConvolution failed. ERROR: %d\n", ret);
                            return ret);
@@ -471,19 +491,24 @@ int main(int argc, char** argv)
     std::string dtypeName = "fp32";
 
     bool useBias = false;
+    bool matchingBias = false;
     bool explicitNoBias = false;
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--bias") {
             useBias = true;
+        } else if (argument == "--bias-dtype=matching") {
+            matchingBias = true;
+        } else if (argument == "--bias-dtype=fp32") {
+            matchingBias = false;
         } else if (argument == "--no-bias") {
             explicitNoBias = true;
         } else if (argument == "--help" || argument == "-h") {
             std::cout << "Usage: " << argv[0]
                       << " [<N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout>]"
-                      << " [fp32|fp16|bf16] [--bias|--no-bias]\n"
-                      << "Bias is disabled by default; --bias supplies the same FP32 [Cout] bias to both kernels.\n";
+                      << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching]\n"
+                      << "Bias is disabled by default; --bias uses FP32 [Cout] bias unless --bias-dtype=matching is supplied.\n";
             return 0;
         } else if (argument.rfind("--", 0) == 0) {
             std::cerr << "Unknown option: " << argument << "\n";
@@ -530,6 +555,7 @@ int main(int argc, char** argv)
     PrintShape("shapeResult", shapeResult);
     std::cout << "dtype = " << dtypeName << "\n";
     std::cout << "bias = " << (useBias ? "yes" : "no") << "\n";
+    if (useBias) std::cout << "bias dtype = " << (matchingBias ? dtypeName : "fp32") << "\n";
 
     if (shapeInput.size() != 5 || shapeWeight.size() != 5 || shapeResult.size() != 5) {
         std::cerr << "Fconv requires five dimensions for input, weights, and output.\n"
@@ -545,9 +571,9 @@ int main(int argc, char** argv)
     CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("Init acl failed. ERROR: %d\n", ret); return ret);
 
     if (dataType == ACL_FLOAT) {
-        ret = aclnnFconvTest<float>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias);
+        ret = aclnnFconvTest<float>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias);
     } else {
-        ret = aclnnFconvTest<uint16_t>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias);
+        ret = aclnnFconvTest<uint16_t>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias);
     }
     // The test's local smart pointers must free device resources before reset.
     Finalize(deviceId, stream);

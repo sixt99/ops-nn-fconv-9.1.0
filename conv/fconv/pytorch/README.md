@@ -67,13 +67,13 @@ The current Fconv kernel supports NCDHW float32, float16, and bfloat16 tensors,
 batch size one, stride and dilation one, groups one, and its current
 pointwise/direct tiling shape constraints. Only zero padding dispatches to
 Fconv; calls with nonzero padding fall back to the native convolution without
-changing the input tensor. Optional channel bias is broadcast into the FP32 L0C
-accumulator inside Fconv; there is no separate bias Add. The Python wrapper
-normalizes bias to a contiguous FP32 vector. The raw Torch operator expects
-`fconv(input, weight, bias=None)` with FP32 bias of shape `[Cout]`.
-Bias is accumulated before output conversion, so FP16/BF16 rounding can differ
-from the former post-convolution Add. The direct path retains its existing
-atomic accumulation of partial results.
+changing the input tensor. Optional bias must have shape `[Cout]` and either
+float32 or the input dtype. The Python wrapper preserves bias dtype and makes
+it contiguous. The direct path initializes GM output with bias in the output
+dtype before atomically accumulating convolution partials. Matching bias is
+broadcast without conversion; FP32 bias is converted for FP16/BF16 output.
+The pointwise path seeds the FP32 L0C accumulator using bias in its storage
+dtype. Neither path launches a separate bias Add kernel.
 
 Rebuild and reinstall **both the custom OPP and this wheel** after this change:
 the generated ACLNN signature now has an optional bias argument before the

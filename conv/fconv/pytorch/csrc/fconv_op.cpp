@@ -52,9 +52,10 @@ void check_bias(const at::Tensor& input, const at::Tensor& weight,
                 const c10::optional<at::Tensor>& bias)
 {
     if (bias.has_value()) {
-        TORCH_CHECK(bias->device() == input.device() && bias->scalar_type() == at::kFloat &&
+        TORCH_CHECK(bias->device() == input.device() && (bias->scalar_type() == at::kFloat ||
+                    bias->scalar_type() == input.scalar_type()) &&
                     bias->dim() == 1 && bias->numel() == weight.size(0) && bias->is_contiguous(),
-                    "fconv: bias must be a contiguous float32 vector of length Cout on the input device");
+                    "fconv: bias must be a contiguous vector of length Cout on the input device, with float32 or input dtype");
     }
 }
 

@@ -66,6 +66,50 @@
       "outputs": [
         {"name": "y", "index": 0, "dtype": "bfloat16", "format": "NCDHW", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"}
       ]
+    },
+    {
+      "bin_filename": "Fconv_a4fba85c5c48ddf8c48f84e71000cbcd",
+      "inputs": [
+        {"name": "x1", "index": 0, "dtype": "float16", "format": "ND", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"},
+        {"name": "filter", "index": 1, "dtype": "float16", "format": "ND", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"},
+        {"name": "bias", "index": 2, "dtype": "float16", "format": "ND", "paramType": "optional", "shape": [-2], "format_match_mode": "FormatAgnostic"}
+      ],
+      "outputs": [
+        {"name": "y", "index": 0, "dtype": "float16", "format": "ND", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"}
+      ]
+    },
+    {
+      "bin_filename": "Fconv_6a53d5cb38fb513deecf179930a7d879",
+      "inputs": [
+        {"name": "x1", "index": 0, "dtype": "float16", "format": "NCDHW", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"},
+        {"name": "filter", "index": 1, "dtype": "float16", "format": "NCDHW", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"},
+        {"name": "bias", "index": 2, "dtype": "float16", "format": "ND", "paramType": "optional", "shape": [-2], "format_match_mode": "FormatAgnostic"}
+      ],
+      "outputs": [
+        {"name": "y", "index": 0, "dtype": "float16", "format": "NCDHW", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"}
+      ]
+    },
+    {
+      "bin_filename": "Fconv_ba10e10031e581af38546ca29812b2cb",
+      "inputs": [
+        {"name": "x1", "index": 0, "dtype": "bfloat16", "format": "ND", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"},
+        {"name": "filter", "index": 1, "dtype": "bfloat16", "format": "ND", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"},
+        {"name": "bias", "index": 2, "dtype": "bfloat16", "format": "ND", "paramType": "optional", "shape": [-2], "format_match_mode": "FormatAgnostic"}
+      ],
+      "outputs": [
+        {"name": "y", "index": 0, "dtype": "bfloat16", "format": "ND", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"}
+      ]
+    },
+    {
+      "bin_filename": "Fconv_ab919a90012fa93ce966c0c44b4bffb4",
+      "inputs": [
+        {"name": "x1", "index": 0, "dtype": "bfloat16", "format": "NCDHW", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"},
+        {"name": "filter", "index": 1, "dtype": "bfloat16", "format": "NCDHW", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"},
+        {"name": "bias", "index": 2, "dtype": "bfloat16", "format": "ND", "paramType": "optional", "shape": [-2], "format_match_mode": "FormatAgnostic"}
+      ],
+      "outputs": [
+        {"name": "y", "index": 0, "dtype": "bfloat16", "format": "NCDHW", "paramType": "required", "shape": [-2], "format_match_mode": "FormatAgnostic"}
+      ]
     }
   ]
 }

@@ -12,10 +12,10 @@
 // N=1 NCDHW: each channel occupies one contiguous spatial plane.
 // Direct-path planes and tile tails are multiples of 16 elements, so
 // DMA stores are 32-byte aligned. Workers own disjoint output chunks.
-template <typename OutputT>
+template <typename OutputT, typename BiasT>
 __aicore__ inline void FconvInitOutputBias(
     const AscendC::LocalTensor<OutputT>& values, const AscendC::GlobalTensor<OutputT>& output,
-    const AscendC::GlobalTensor<float>& bias, int64_t channels, int64_t spatial,
+    const AscendC::GlobalTensor<BiasT>& bias, int64_t channels, int64_t spatial,
     int64_t worker, int64_t workers)
 {
     constexpr uint32_t TILE = 4096;
@@ -27,7 +27,10 @@ __aicore__ inline void FconvInitOutputBias(
         const uint32_t count = static_cast<uint32_t>(spatial - begin < TILE ? spatial - begin : TILE);
         const int64_t offset = channel * spatial + begin;
         // Match the output dtype before subsequent atomic convolution updates.
-        if constexpr (std::is_same<OutputT, bfloat16_t>::value) {
+        if constexpr (std::is_same<OutputT, BiasT>::value) {
+            // Matching bias/output types: broadcast directly without conversion.
+            AscendC::Duplicate(values, bias.GetValue(channel), count);
+        } else if constexpr (std::is_same<OutputT, bfloat16_t>::value) {
             // Bisheng does not support a C++ float-to-BF16 scalar cast on 910B.
             AscendC::Duplicate(values, AscendC::Cast(bias.GetValue(channel)), count);
         } else {

@@ -7,17 +7,30 @@
 #ifndef FCONV_BIAS_H
 #define FCONV_BIAS_H
 
-// Conv3DV2's pointwise bias path: an FP32 M x 8 matrix with bias in
-// column zero, multiplied by an 8 x N matrix of ones, initializes L0C.
-// The remaining seven columns are zero, so bias is added exactly once.
+#include <type_traits>
+
+template <typename T>
+__aicore__ inline T FconvBiasConstant(float value)
+{
+    if constexpr (std::is_same<T, bfloat16_t>::value) {
+        return AscendC::Cast(value);
+    } else {
+        return static_cast<T>(value);
+    }
+}
+
+// Pointwise bias remains in its storage dtype. A matrix with bias in
+// column zero times a matrix of ones seeds FP32 L0C exactly once per output.
+// K is one 32-byte block: 8 for FP32, 16 for FP16/BF16.
+template <typename BiasT>
 __aicore__ inline void FconvLoadBias(
-    const AscendC::GlobalTensor<float>& bias, const AscendC::LocalTensor<float>& tile,
+    const AscendC::GlobalTensor<BiasT>& bias, const AscendC::LocalTensor<BiasT>& tile,
     int64_t channelBase, uint32_t channels)
 {
     AscendC::PipeBarrier<PIPE_ALL>();
     const uint32_t alignedM = (channels + 15) / 16 * 16;
     AscendC::InitConstValue(tile,
-        AscendC::InitConstValueParams<float>{1, static_cast<uint16_t>(alignedM), 0, 0.0f});
+        AscendC::InitConstValueParams<BiasT>{1, static_cast<uint16_t>(alignedM), 0, FconvBiasConstant<BiasT>(0.0f)});
     AscendC::PipeBarrier<PIPE_MTE2>();
     AscendC::Nd2NzParams copy{};
     copy.ndNum = 1;
@@ -31,9 +44,10 @@ __aicore__ inline void FconvLoadBias(
     AscendC::PipeBarrier<PIPE_ALL>();
 }
 
+template <typename BiasT>
 __aicore__ inline void FconvSeedBias(
-    AscendC::TPipe& pipe, const AscendC::LocalTensor<float>& accumulator, const AscendC::LocalTensor<float>& tile,
-    const AscendC::LocalTensor<float>& biasA, const AscendC::LocalTensor<float>& biasB,
+    AscendC::TPipe& pipe, const AscendC::LocalTensor<float>& accumulator, const AscendC::LocalTensor<BiasT>& tile,
+    const AscendC::LocalTensor<BiasT>& biasA, const AscendC::LocalTensor<BiasT>& biasB,
     uint32_t channels, uint32_t columns, bool restoreHf32)
 {
     // Fetch unused event IDs; every set/wait is consumed within this call.
@@ -48,7 +62,7 @@ __aicore__ inline void FconvSeedBias(
     load.srcStride = 1;
     AscendC::LoadData(biasA, tile, load);
     AscendC::InitConstValue(biasB,
-        AscendC::InitConstValueParams<float>{1, static_cast<uint16_t>(columns / 16), 0, 1.0f});
+        AscendC::InitConstValueParams<BiasT>{1, static_cast<uint16_t>(columns / 16), 0, FconvBiasConstant<BiasT>(1.0f)});
     AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(operandsReady);
     AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(operandsReady);
     // Preserve all FP32 bias mantissa bits, including for FP16/BF16 inputs.
@@ -56,7 +70,7 @@ __aicore__ inline void FconvSeedBias(
     AscendC::MmadParams mm{};
     mm.m = channels;
     mm.n = columns;
-    mm.k = 8;
+    mm.k = 32 / sizeof(BiasT);
     mm.cmatrixInitVal = true;
     AscendC::Mmad(accumulator, biasA, biasB, mm);
     // Only Cube must finish before restoring HF32 and reusing L0A/L0B.

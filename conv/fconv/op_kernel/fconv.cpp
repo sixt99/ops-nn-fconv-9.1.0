@@ -78,12 +78,17 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
     using InputT = DTYPE_X1;
     using WeightT = DTYPE_FILTER;
     using OutputT = DTYPE_Y;
+#if defined(DTYPE_BIAS)
+    using BiasT = DTYPE_BIAS;
+#else
+    using BiasT = float;
+#endif
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     REGISTER_TILING_DEFAULT(FconvTilingData);
     GET_TILING_DATA(tilingData, tiling);
-    AscendC::GlobalTensor<float> biasGm;
+    AscendC::GlobalTensor<BiasT> biasGm;
     if (tilingData.hasBias) {
-        biasGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(bias), tilingData.Cout);
+        biasGm.SetGlobalBuffer(reinterpret_cast<__gm__ BiasT*>(bias), tilingData.Cout);
     }
 
     if constexpr (schMode == FCONV_TPL_SCH_MODE_POINTWISE_MATMUL) {
@@ -98,13 +103,13 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             AscendC::TPipe biasPipe;
             AscendC::TBuf<AscendC::TPosition::A1> biasBuffer;
             biasPipe.InitBuffer(biasBuffer, 4096);
-            auto biasTile = biasBuffer.Get<float>();
+            auto biasTile = biasBuffer.Get<BiasT>();
             AscendC::LocalMemAllocator<AscendC::Hardware::L0C> cAllocator;
             auto cTile = cAllocator.Alloc<AscendC::TPosition::CO1, float>(mmTiling->baseM * mmTiling->baseN);
             AscendC::LocalMemAllocator<AscendC::Hardware::L0A> biasAAllocator;
             AscendC::LocalMemAllocator<AscendC::Hardware::L0B> biasBAllocator;
-            auto biasA = biasAAllocator.Alloc<AscendC::TPosition::A2, float>(mmTiling->baseM * 8);
-            auto biasB = biasBAllocator.Alloc<AscendC::TPosition::B2, float>(mmTiling->baseN * 8);
+            auto biasA = biasAAllocator.Alloc<AscendC::TPosition::A2, BiasT>(mmTiling->baseM * (32 / sizeof(BiasT)));
+            auto biasB = biasBAllocator.Alloc<AscendC::TPosition::B2, BiasT>(mmTiling->baseN * (32 / sizeof(BiasT)));
             matmul::Matmul<
                 matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, WeightT>,
                 matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, InputT>,

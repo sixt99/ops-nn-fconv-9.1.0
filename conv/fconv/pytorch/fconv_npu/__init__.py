@@ -273,7 +273,7 @@ def fconv3d(
             ),
             flush=True,
         )
-    fused_bias = _as_nd(bias.to(torch.float32)) if bias is not None else None
+    fused_bias = _as_nd(bias) if bias is not None else None
     result = torch.ops.fconv_npu.fconv(contiguous_input, contiguous_weight, fused_bias)
     with _stats_lock:
         _fconv_calls += 1

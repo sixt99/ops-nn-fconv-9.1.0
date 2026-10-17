@@ -170,10 +170,11 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
     tilingData.hasBias = biasShape != nullptr;
     if (tilingData.hasBias) {
         const auto* biasDesc = context->GetOptionalInputDesc(2);
-        OP_CHECK_IF(biasDesc == nullptr || biasDesc->GetDataType() != ge::DT_FLOAT ||
+        OP_CHECK_IF(biasDesc == nullptr ||
+                        (biasDesc->GetDataType() != ge::DT_FLOAT && biasDesc->GetDataType() != dataType) ||
                         biasShape->GetStorageShape().GetDimNum() != 1 ||
                         biasShape->GetStorageShape().GetDim(0) != tilingData.Cout,
-                    OP_LOGE(context->GetNodeName(), "Fconv bias must be a FLOAT vector of length Cout."),
+                    OP_LOGE(context->GetNodeName(), "Fconv bias must be a vector of length Cout with FLOAT or input dtype."),
                     return ge::GRAPH_FAILED);
     }
 

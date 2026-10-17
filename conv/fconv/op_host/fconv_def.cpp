@@ -23,25 +23,34 @@ public:
     {
         this->Input("x1")                                       // 输入x1定义
             .ParamType(REQUIRED)                                // 必选输入
-            .DataType({ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16})
+            .DataType({ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16,
+                       ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16})
             .Format({ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
+                     ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
                      ge::FORMAT_ND, ge::FORMAT_NCDHW})
             .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
+                                 ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
                                  ge::FORMAT_ND, ge::FORMAT_NCDHW})
             .AutoContiguous();                                  // 内存自动连续化
         this->Input("filter")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16})
+            .DataType({ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16,
+                       ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16})
             .Format({ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
+                     ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
                      ge::FORMAT_ND, ge::FORMAT_NCDHW})
             .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
+                                 ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
                                  ge::FORMAT_ND, ge::FORMAT_NCDHW})
             .AutoContiguous();
         this->Input("bias")
             .ParamType(OPTIONAL)
-            .DataType({ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT})
-            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
-            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .DataType({ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
+                       ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
+                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
+                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
             .AutoContiguous();
         // this->Attr("strides").AttrType(REQUIRED).ListInt();
         // this->Attr("pads").AttrType(OPTIONAL).ListInt({0, 0, 0, 0, 0, 0});
@@ -49,10 +58,13 @@ public:
         // this->Attr("groups").AttrType(OPTIONAL).Int(1);
         this->Output("y")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16})
+            .DataType({ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16,
+                       ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16})
             .Format({ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
+                     ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
                      ge::FORMAT_ND, ge::FORMAT_NCDHW})
             .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
+                                 ge::FORMAT_ND, ge::FORMAT_NCDHW, ge::FORMAT_ND, ge::FORMAT_NCDHW,
                                  ge::FORMAT_ND, ge::FORMAT_NCDHW})
             .AutoContiguous();                                  // 内存自动连续化
 
