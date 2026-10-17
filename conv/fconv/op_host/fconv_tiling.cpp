@@ -247,7 +247,6 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                         tilingData.l0cBytes % 2048 != 0 ||
                         tileM * tileN * sizeof(float) > tilingData.l0cBytes / 2 ||
                         tilingData.l1Bytes < 3u * 128u * (128u * sizeof(float) / elementBytes) * elementBytes +
-                            (tilingData.hasBias && elementBytes != sizeof(float) ? 4096u : 0u) +
                             tileK * ((static_cast<uint64_t>(tilingData.Win) + 15u) / 16u * 16u) * elementBytes,
                     OP_LOGE(context->GetNodeName(), "Fconv mode 3 tiles do not fit the reported L1/L0 capacities."),
                     return ge::GRAPH_FAILED);

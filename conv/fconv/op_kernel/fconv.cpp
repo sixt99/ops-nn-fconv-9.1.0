@@ -229,22 +229,16 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
         weightsGm.SetGlobalBuffer(weights, gemmM * gemmK);
         outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(y), gemmM * gemmN);
 
-        // Initialize atomic reduction output: FP32 bias, or zero for the other paths.
+        // Initialize GM with bias (rounded to OutputT), or zero, before atomic reduction.
         if ASCEND_IS_AIV {
             constexpr uint32_t ZERO_TILE_ELEMS = 8192;
             AscendC::LocalMemAllocator<AscendC::Hardware::UB> ubAllocator;
-            AscendC::LocalTensor<OutputT> zeroUb = ubAllocator.Alloc<OutputT>(ZERO_TILE_ELEMS);
-            if constexpr (sizeof(OutputT) == sizeof(float)) {
-                if (tilingData.hasBias) {
-                    // Explicit FP32 view also type-checks in non-template FP16/BF16 builds.
-                    AscendC::GlobalTensor<float> biasOutputGm;
-                    biasOutputGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(y), Cout * gemmN);
-                    FconvInitOutputBias(zeroUb.ReinterpretCast<float>(), biasOutputGm, biasGm, Cout, gemmN,
-                        AscendC::GetBlockIdx(), AscendC::GetBlockNum() * AscendC::GetSubBlockNum());
-                }
-            }
-            if (!(tilingData.hasBias && sizeof(OutputT) == sizeof(float))) {
-                AscendC::Duplicate(zeroUb, static_cast<OutputT>(0), ZERO_TILE_ELEMS);
+            AscendC::LocalTensor<OutputT> initUb = ubAllocator.Alloc<OutputT>(ZERO_TILE_ELEMS);
+            if (tilingData.hasBias) {
+                FconvInitOutputBias(initUb, outputGm, biasGm, Cout, gemmN,
+                    AscendC::GetBlockIdx(), AscendC::GetBlockNum() * AscendC::GetSubBlockNum());
+            } else {
+                AscendC::Duplicate(initUb, static_cast<OutputT>(0), ZERO_TILE_ELEMS);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
 
@@ -261,10 +255,10 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                     zeroCopyParams.srcStride = 0;
                     zeroCopyParams.dstStride = 0;
                     zeroCopyParams.rsv = 0;
-                    AscendC::DataCopyPad(outputGm[outBase], zeroUb, zeroCopyParams);
+                    AscendC::DataCopyPad(outputGm[outBase], initUb, zeroCopyParams);
                 }
             }
-            // Finish reading zeroUb before its storage is reused by the transpose.
+            // Finish reading the initialization buffer before the transpose reuses its storage.
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         }
@@ -314,7 +308,6 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
 
         // AIV work is complete; only AIC allocates cube buffers and runs the convolution.
         if ASCEND_IS_AIC {
-            const bool seedAccumulatorBias = tilingData.hasBias && sizeof(OutputT) != sizeof(float);
             constexpr uint32_t A1_SLOT_COUNT = 3;
             constexpr uint32_t CIN_TILE_SIZE = 128 * sizeof(float) / sizeof(InputT);
             constexpr uint32_t A1_SLOT_ELEMENTS = 128 * CIN_TILE_SIZE;
@@ -323,7 +316,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             constexpr uint32_t BLOCK_COLS = 32 / sizeof(InputT);
             constexpr uint32_t BLOCK_ELEMENTS = BLOCK_ROWS * BLOCK_COLS;
             constexpr int64_t A1_RESERVED_BYTES = A1_SLOT_COUNT * A1_SLOT_ELEMENTS * sizeof(WeightT);
-            const int64_t B1_RESERVED_BYTES = static_cast<int64_t>(l1Bytes) - A1_RESERVED_BYTES - (seedAccumulatorBias ? 4096 : 0);
+            const int64_t B1_RESERVED_BYTES = static_cast<int64_t>(l1Bytes) - A1_RESERVED_BYTES;
 
             const int64_t coutSize = Cout < 128 ? Cout : 128;
             const int64_t cinSize = Cin < CIN_TILE_SIZE ? Cin : CIN_TILE_SIZE;
@@ -357,13 +350,6 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             AscendC::LocalTensor<InputT> b2Local =
                 l0bAllocator.Alloc<AscendC::TPosition::B2, InputT>(2 * bSlotElements);
             AscendC::LocalTensor<float> cLocal = l0cAllocator.Alloc<AscendC::TPosition::CO1, float>(2 * cHalfElements);
-
-            AscendC::TBuf<AscendC::TPosition::A1> biasBuffer;
-            AscendC::LocalTensor<float> biasTile;
-            if (seedAccumulatorBias) {
-                pipe.InitBuffer(biasBuffer, 4096);
-                biasTile = biasBuffer.Get<float>();
-            }
 
             // Reserve slot events through TPipe on AIC only; these events do not exist on AIV.
             AscendC::TEventID a1Ready[A1_SLOT_COUNT]{};    // GM -> A1 slot i is ready
@@ -517,9 +503,6 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                             const int64_t coutBase = coutBlock * coutSize;
                             const int64_t coutNow = coutBase + coutSize <= Cout ? coutSize : Cout - coutBase;
                             const uint16_t M = static_cast<uint16_t>(coutNow);
-                            if (seedAccumulatorBias && cinBlock == 0) {
-                                FconvLoadBias(biasGm, biasTile, coutBase, M);
-                            }
                             const uint16_t K = static_cast<uint16_t>(cinNow);
                             const uint32_t mBlocks = M >> 4;
                             const uint16_t halfK = K >> 1;
@@ -740,9 +723,6 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                                             const uint16_t N = static_cast<uint16_t>(
                                                 spatialEnd - tileBegin < OUTPUT_TILE_SIZE ? spatialEnd - tileBegin :
                                                                                             OUTPUT_TILE_SIZE);
-                                            // Exactly one partial result owns each output's bias:
-                                            // Cin block 0 and the kd=kh=0 contribution.
-                                            const bool seedBias = seedAccumulatorBias && cinBlock == 0 && kd == 0 && kh == 0;
                                             AscendC::MmadParams mm{};
                                             mm.m = M;
                                             mm.n = N;
@@ -756,17 +736,9 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                                                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(aReady[kPart]);
                                                     if (kw == 0 && kPart == 0) {
                                                         AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(cReusable[cHalf]);
-                                                        if (seedBias) {
-                                                            // Half 0 already holds this tile's operands. Half 1 is
-                                                            // free here; the following prefetch reloads it before use.
-                                                            FconvSeedBias(pipe, cLocal[cHalf * cHalfElements], biasTile,
-                                                                a2Local[M * halfK].template ReinterpretCast<float>(),
-                                                                b2Local[bSlotElements].template ReinterpretCast<float>(),
-                                                                M, N, sizeof(InputT) == sizeof(float));
-                                                        }
                                                     }
 
-                                                    mm.cmatrixInitVal = !seedBias && kw == 0 && kPart == 0;
+                                                    mm.cmatrixInitVal = kw == 0 && kPart == 0;
                                                     AscendC::Mmad(
                                                         cLocal[cHalf * cHalfElements], a2Local[kPart * M * halfK],
                                                         b2Local[kPart * bSlotElements], mm);
