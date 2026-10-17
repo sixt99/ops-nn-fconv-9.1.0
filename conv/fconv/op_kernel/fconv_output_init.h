@@ -43,4 +43,23 @@ __aicore__ inline void FconvInitOutputBias(
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventId);
     }
 }
+
+// Choose pointer width from the validated runtime descriptor. Optional-input
+// compiler macros must never decide how the supplied bias allocation is read.
+template <typename OutputT>
+__aicore__ inline void FconvInitOutputBiasFromStorage(
+    const AscendC::LocalTensor<OutputT>& values, const AscendC::GlobalTensor<OutputT>& output,
+    GM_ADDR biasAddress, bool biasIsFp32, int64_t channels, int64_t spatial,
+    int64_t worker, int64_t workers)
+{
+    if (biasIsFp32) {
+        AscendC::GlobalTensor<float> bias;
+        bias.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(biasAddress), channels);
+        FconvInitOutputBias(values, output, bias, channels, spatial, worker, workers);
+    } else {
+        AscendC::GlobalTensor<OutputT> bias;
+        bias.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(biasAddress), channels);
+        FconvInitOutputBias(values, output, bias, channels, spatial, worker, workers);
+    }
+}
 #endif

@@ -19,7 +19,7 @@ for expression in (
     "constuint16_thalfK=K>>1;",
     "mm.n=N;",
     "mm.k=halfK;",
-    "mm.cmatrixInitVal=!seedBias&&kw==0&&kPart==0;",
+    "mm.cmatrixInitVal=kw==0&&kPart==0;",
     "a2Local[kPart*M*halfK]",
     "b2Local[kPart*bSlotElements]",
     "nextKw*A1_SLOT_ELEMENTS+nextPart*M*halfK",

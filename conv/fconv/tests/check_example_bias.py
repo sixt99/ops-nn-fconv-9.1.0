@@ -1,6 +1,6 @@
 """Compile/run the actual standalone example with host ACL API stubs.
 
-Checks CLI parsing, bias dtype/layout/values, and identical operands sent to
+Checks CLI parsing, bias dtype/layout/values, and equivalent bias values sent to
 native and Fconv. Does not validate device convolution arithmetic or timings.
 """
 from pathlib import Path
@@ -47,12 +47,18 @@ inline aclTensor* aclCreateTensor(const int64_t* shape,size_t rank,aclDataType d
 inline int aclDestroyTensor(const aclTensor* p) {delete p;return 0;}
 inline aclIntArray* aclCreateIntArray(const int64_t*,size_t) {return new aclIntArray;}
 inline int aclDestroyIntArray(const aclIntArray* p) {delete p;return 0;}
+inline float readBias(aclTensor* bias,int64_t c) {
+    if(bias->dtype==ACL_FLOAT)return static_cast<float*>(bias->data)[c];
+    uint16_t bits=static_cast<uint16_t*>(bias->data)[c];
+    if(bias->dtype==ACL_FLOAT16)return aclFloat16ToFloat(bits);
+    uint32_t full=uint32_t(bits)<<16;float value;std::memcpy(&value,&full,4);return value;
+}
 inline void checkBias(aclTensor* bias,aclTensor* weight) {
     if(!bias)return;
-    assert(bias->dtype==ACL_FLOAT && bias->format==ACL_FORMAT_ND);
+    assert((bias->dtype==ACL_FLOAT || bias->dtype==weight->dtype) && bias->format==ACL_FORMAT_ND);
     assert(bias->shape.size()==1 && bias->shape[0]==weight->shape[0]);
     for(int64_t c=0;c<bias->shape[0];++c)
-        assert(static_cast<float*>(bias->data)[c]==(int(c%17)-8)/8.f);
+        assert(readBias(bias,c)==(int(c%17)-8)/8.f);
 }
 inline int aclnnFconvGetWorkspaceSize(aclTensor*,aclTensor* weight,aclTensor* bias,aclTensor* output,
                                      uint64_t* size,aclOpExecutor** executor) {
@@ -62,14 +68,19 @@ inline int aclnnFconvGetWorkspaceSize(aclTensor*,aclTensor* weight,aclTensor* bi
 inline int aclnnConvolutionGetWorkspaceSize(aclTensor*,aclTensor* weight,aclTensor* bias,
         aclIntArray*,aclIntArray*,aclIntArray*,bool,aclIntArray*,int,aclTensor* output,int8_t,
         uint64_t* size,aclOpExecutor** executor) {
-    assert(bias==lastFconvBias);checkBias(bias,weight);
+    assert(bool(bias)==bool(lastFconvBias));
+    if(bias) {
+        assert(bias->dtype==ACL_FLOAT);
+        for(int64_t c=0;c<bias->shape[0];++c) assert(readBias(bias,c)==readBias(lastFconvBias,c));
+    }
+    checkBias(bias,weight);
     static aclOpExecutor e;e={output,bias};*executor=&e;*size=0;return 0;
 }
 inline int execute(aclOpExecutor* e) {
     int64_t spatial=e->output->shape[2]*e->output->shape[3]*e->output->shape[4];
     int64_t count=e->output->shape[0]*e->output->shape[1]*spatial;
     for(int64_t i=0;i<count;++i) {
-        float value=e->bias?static_cast<float*>(e->bias->data)[i/spatial%e->output->shape[1]]:0;
+        float value=e->bias?readBias(e->bias,i/spatial%e->output->shape[1]):0;
         if(e->output->dtype==ACL_FLOAT)static_cast<float*>(e->output->data)[i]=value;
         else {
             uint16_t bits;
@@ -103,11 +114,14 @@ with tempfile.TemporaryDirectory(prefix='fconv_example_bias_') as tmp:
     for shapes in [('1,32,1,1,16','16,32,1,1,1','1,16,1,1,16'),
                    ('1,32,3,3,18','16,32,3,3,3','1,16,1,1,16')]:
         for dtype in ('fp32','fp16','bf16'):
-            for flags in ([],['--no-bias'],['--bias']):
+            for flags in ([],['--no-bias'],['--bias'],['--bias','--bias-dtype=fp32'],['--bias','--bias-dtype=matching'],['--bias','--zero-input']):
                 result=subprocess.run([str(executable),*shapes,dtype,*flags],env=env,text=True,capture_output=True)
                 assert result.returncode==0, result.stdout+result.stderr
                 assert 'Correctness check PASSED' in result.stdout
-                assert ('bias = yes' if flags==['--bias'] else 'bias = no') in result.stdout
+                assert ('bias = yes' if '--bias' in flags else 'bias = no') in result.stdout
+                if '--bias' in flags:
+                    expected_dtype='fp32' if '--bias-dtype=fp32' in flags else dtype
+                    assert f'bias dtype = {expected_dtype}' in result.stdout
                 count+=1
     for bad in ('nan','finite'):
         result=subprocess.run([str(executable),'1,32,1,1,16','16,32,1,1,1','1,16,1,1,16','--bias'],
@@ -118,4 +132,4 @@ with tempfile.TemporaryDirectory(prefix='fconv_example_bias_') as tmp:
         assert result.returncode!=0
     result=subprocess.run([str(executable),'--help'],env=env,text=True,capture_output=True)
     assert result.returncode==0 and '--bias|--no-bias' in result.stdout
-print(f'PASS: {count} example runs; both convolution paths, all dtypes, default/explicit bias modes, shared bias operands, non-finite/mismatch rejection and CLI errors')
+print(f'PASS: {count} example runs; both convolution paths, all dtypes, default/explicit bias modes, matching/FP32 bias operands and zero-input checks, non-finite/mismatch rejection and CLI errors')

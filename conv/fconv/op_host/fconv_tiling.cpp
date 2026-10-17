@@ -176,6 +176,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                         biasShape->GetStorageShape().GetDim(0) != tilingData.Cout,
                     OP_LOGE(context->GetNodeName(), "Fconv bias must be a vector of length Cout with FLOAT or input dtype."),
                     return ge::GRAPH_FAILED);
+        tilingData.biasIsFp32 = biasDesc->GetDataType() == ge::DT_FLOAT;
     }
 
     const bool isPointwise = tilingData.Kd == 1 && tilingData.Kh == 1 && tilingData.Kw == 1;

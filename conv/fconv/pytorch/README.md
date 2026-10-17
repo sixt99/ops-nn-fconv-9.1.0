@@ -72,6 +72,8 @@ float32 or the input dtype. The Python wrapper preserves bias dtype and makes
 it contiguous. The direct path initializes GM output with bias in the output
 dtype before atomically accumulating convolution partials. Matching bias is
 broadcast without conversion; FP32 bias is converted for FP16/BF16 output.
+The validated runtime bias descriptor selects the storage type through tiling;
+optional-input compiler macros do not select the bias pointer type.
 The pointwise path seeds the FP32 L0C accumulator using bias in its storage
 dtype. Neither path launches a separate bias Add kernel.
 

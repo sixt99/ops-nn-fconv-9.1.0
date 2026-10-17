@@ -48,19 +48,23 @@ template<class A,class B,class C,class Bias,const auto& Config> struct Matmul {
     void End() { assert(computed); computed=false; }
 };
 }
-template<class InputT> void runBiasPointwise(InputT* x,InputT* filter,float* bias,InputT* y,CubeTiling* mmTiling) {
+
+'''
+pointwise_helper = (root/'op_kernel/fconv_pointwise_bias.h').read_text()
+pointwise_helper = pointwise_helper.replace('const AscendC::tiling::TCubeTiling*', 'const CubeTiling*')
+wrapper = r'''
+template<class InputT, class BiasT> void runBiasPointwise(InputT* x,InputT* filter,BiasT* bias,InputT* y,CubeTiling* mmTiling) {
     using WeightT=InputT; using OutputT=InputT;
-    struct { bool hasBias=true; } tilingData;
-    AscendC::GlobalTensor<float> biasGm{bias,mmTiling->M};
+    struct { bool hasBias=true; bool biasIsFp32=std::is_same<BiasT,float>::value; } tilingData;
 '''
 main = r'''
-template<class T> void check(unsigned m,unsigned n,unsigned k,unsigned cores,bool zero) {
+template<class T, class BiasT=float> void check(unsigned m,unsigned n,unsigned k,unsigned cores,bool zero) {
     CubeTiling t{m,n,k,k,std::min(128u,(m+15)/16*16),std::min(128u,(n+15)/16*16)};
     std::vector<T> x(k*n), weights(m*k), output(m*n,T(-999));
-    std::vector<float> bias(m);
+    std::vector<BiasT> bias(m);
     for(unsigned i=0;i<x.size();++i) x[i]=T(zero ? 0.f : float(int(i%7)-3)/8);
     for(unsigned i=0;i<weights.size();++i) weights[i]=T(float(int(i%5)-2)/8);
-    for(unsigned i=0;i<m;++i) bias[i]=zero ? 1.000123f + float(i % 13) * 0.000017f : float(int(i%13)-6)/4;
+    for(unsigned i=0;i<m;++i) bias[i]=BiasT(zero ? 1.000123f + float(i % 13) * 0.000017f : float(int(i%13)-6)/4);
     AscendC::l1Capacity=512*1024; AscendC::l0cCapacity=128*1024;
     AscendC::blocks=cores;
     AscendC::atomic=false;
@@ -83,14 +87,16 @@ int main() {
         check<float>(17,144,32,cores,zero);
         check<float>(144,256,160,cores,zero);
         check<half>(17,131,32,cores,zero);
+        check<half,half>(17,131,32,cores,zero);
+        check<bfloat16_t,bfloat16_t>(33,257,32,cores,zero);
         check<bfloat16_t>(33,257,32,cores,zero);
     }
-    std::cout << "PASS: 30 actual pointwise branch cases, zero/random inputs, FP32/FP16/BF16, channel/spatial tails and multicore coverage\n";
+    std::cout << "PASS: 42 actual pointwise branch cases, zero/random inputs, FP32/FP16/BF16, channel/spatial tails and multicore coverage\n";
 }
 '''
 with tempfile.TemporaryDirectory(prefix='fconv_bias_pointwise_') as tmp:
     path = Path(tmp)
-    (path/'test.cpp').write_text(stub + (root/'op_kernel/fconv_bias.h').read_text() + model + body + '\n}\n' + main)
+    (path/'test.cpp').write_text(stub + (root/'op_kernel/fconv_bias.h').read_text() + model + pointwise_helper + wrapper + body + '\n}\n' + main)
     subprocess.run(['g++','-std=c++17','-O1','-Wall','-Wextra','-fsanitize=address,undefined',
                     '-fno-omit-frame-pointer',str(path/'test.cpp'),'-o',str(path/'test')],check=True)
     subprocess.run([str(path/'test')], check=True, env={**os.environ, 'ASAN_OPTIONS':'detect_leaks=0'}, timeout=90)
@@ -105,7 +111,7 @@ with tempfile.TemporaryDirectory(prefix='fconv_bias_pointwise_') as tmp:
         helper[:helper.rindex(wait)] + helper[helper.rindex(wait):].replace(wait, '', 1),
     ]
     for modified in mutations:
-        (path/'test.cpp').write_text(stub + modified + model + body + '\n}\n' + main)
+        (path/'test.cpp').write_text(stub + modified + model + pointwise_helper + wrapper + body + '\n}\n' + main)
         subprocess.run(['g++','-std=c++17','-O1',str(path/'test.cpp'),'-o',str(path/'test')],check=True)
         result = subprocess.run([str(path/'test')], capture_output=True, text=True, timeout=90)
         assert result.returncode != 0 and 'Assertion' in result.stderr, result.stdout + result.stderr

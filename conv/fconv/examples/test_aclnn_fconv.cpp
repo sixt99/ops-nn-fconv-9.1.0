@@ -205,7 +205,7 @@ int executeBaselineConvolution(
 template <typename T>
 int aclnnFconvTest(
     std::vector<int64_t> shapeInput, std::vector<int64_t> shapeWeight, std::vector<int64_t> shapeResult,
-    aclrtStream& stream, aclDataType dataType, bool useBias, bool matchingBias)
+    aclrtStream& stream, aclDataType dataType, bool useBias, bool matchingBias, bool zeroInput)
 {
     aclError ret = ACL_SUCCESS;
     // [SIXTE]
@@ -237,7 +237,7 @@ int aclnnFconvTest(
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     std::vector<T> inputData(GetShapeSize(shapeInput));
     for (auto& v : inputData) {
-        v = EncodeValue<T>(dist(gen), dataType);
+        v = EncodeValue<T>(zeroInput ? 0.0f : dist(gen), dataType);
     }
     std::vector<T> weightData(GetShapeSize(shapeWeight));
     for (auto& v : weightData) {
@@ -493,6 +493,7 @@ int main(int argc, char** argv)
 
     bool useBias = false;
     bool matchingBias = true;
+    bool zeroInput = false;
     bool explicitNoBias = false;
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
@@ -503,12 +504,14 @@ int main(int argc, char** argv)
             matchingBias = true;
         } else if (argument == "--bias-dtype=fp32") {
             matchingBias = false;
+        } else if (argument == "--zero-input") {
+            zeroInput = true;
         } else if (argument == "--no-bias") {
             explicitNoBias = true;
         } else if (argument == "--help" || argument == "-h") {
             std::cout << "Usage: " << argv[0]
                       << " [<N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout>]"
-                      << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching]\n"
+                      << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching] [--zero-input]\n"
                       << "Bias is disabled by default; --bias uses input-dtype [Cout] bias unless --bias-dtype=fp32 is supplied.\n";
             return 0;
         } else if (argument.rfind("--", 0) == 0) {
@@ -556,6 +559,7 @@ int main(int argc, char** argv)
     PrintShape("shapeResult", shapeResult);
     std::cout << "dtype = " << dtypeName << "\n";
     std::cout << "bias = " << (useBias ? "yes" : "no") << "\n";
+    if (zeroInput) std::cout << "input values = zero (bias-only check)\n";
     if (useBias) std::cout << "bias dtype = " << (matchingBias ? dtypeName : "fp32") << "\n";
 
     if (shapeInput.size() != 5 || shapeWeight.size() != 5 || shapeResult.size() != 5) {
@@ -572,9 +576,9 @@ int main(int argc, char** argv)
     CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("Init acl failed. ERROR: %d\n", ret); return ret);
 
     if (dataType == ACL_FLOAT) {
-        ret = aclnnFconvTest<float>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias);
+        ret = aclnnFconvTest<float>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias, zeroInput);
     } else {
-        ret = aclnnFconvTest<uint16_t>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias);
+        ret = aclnnFconvTest<uint16_t>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias, zeroInput);
     }
     // The test's local smart pointers must free device resources before reset.
     Finalize(deviceId, stream);

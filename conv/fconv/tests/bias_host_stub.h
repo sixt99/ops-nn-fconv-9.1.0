@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <vector>
 #define __gm__
+using GM_ADDR = void*;
 #define __aicore__
 constexpr int PIPE_M = 0;
 constexpr int PIPE_ALL = 1;
@@ -33,6 +34,7 @@ struct bfloat16_t {
 };
 enum class QuantMode_t { NoQuant, F322BF16, F322F16 };
 namespace AscendC {
+inline bfloat16_t Cast(float value) { return bfloat16_t(value); }
 inline int64_t workerId = 0, blocks = 1;
 inline unsigned fixCount = 0, rowCopies = 0, fullCopies = 0, aCopies = 0;
 inline uint64_t l1Capacity = 0, l0cCapacity = 0;
@@ -303,12 +305,14 @@ inline void DataCopy(LocalTensor<float> dst, GlobalTensor<float> src, uint32_t c
     assert(count % 8 == 0 && count <= 4096);
     for (unsigned i = 0; i < count; ++i) dst.at(i) = src.at(i);
 }
-inline void DataCopy(GlobalTensor<float> dst, LocalTensor<float> src, uint32_t count)
+template <class T>
+inline void DataCopy(GlobalTensor<T> dst, LocalTensor<T> src, uint32_t count)
 {
-    assert(count % 8 == 0 && count <= 4096);
+    assert(count % (32 / sizeof(T)) == 0 && count <= 4096);
     for (unsigned i = 0; i < count; ++i) dst.at(i) = src.at(i);
 }
-inline void Duplicate(LocalTensor<float> dst, float value, uint32_t count)
+template <class T>
+inline void Duplicate(LocalTensor<T> dst, T value, uint32_t count)
 {
     assert(count <= 4096);
     for (uint32_t i=0; i<count; ++i) dst.at(i)=value;

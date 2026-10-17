@@ -20,6 +20,7 @@
 
 struct FconvTilingData {
     uint32_t hasBias;
+    uint32_t biasIsFp32; // Runtime descriptor selects FP32 vs matching input/output storage.
     int64_t totalLength;
     int64_t tileNum;
     int64_t N;
