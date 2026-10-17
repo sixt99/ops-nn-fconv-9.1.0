@@ -491,7 +491,7 @@ int main(int argc, char** argv)
     std::string dtypeName = "fp32";
 
     bool useBias = false;
-    bool matchingBias = false;
+    bool matchingBias = true;
     bool explicitNoBias = false;
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
@@ -508,7 +508,7 @@ int main(int argc, char** argv)
             std::cout << "Usage: " << argv[0]
                       << " [<N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout>]"
                       << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching]\n"
-                      << "Bias is disabled by default; --bias uses FP32 [Cout] bias unless --bias-dtype=matching is supplied.\n";
+                      << "Bias is disabled by default; --bias uses input-dtype [Cout] bias unless --bias-dtype=fp32 is supplied.\n";
             return 0;
         } else if (argument.rfind("--", 0) == 0) {
             std::cerr << "Unknown option: " << argument << "\n";
