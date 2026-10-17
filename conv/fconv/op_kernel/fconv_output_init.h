@@ -6,6 +6,8 @@
 #ifndef FCONV_OUTPUT_INIT_H
 #define FCONV_OUTPUT_INIT_H
 
+#include <type_traits>
+
 // Initialize GM before any atomic convolution writes. No output read is needed.
 // N=1 NCDHW: each channel occupies one contiguous spatial plane.
 // Direct-path planes and tile tails are multiples of 16 elements, so
@@ -25,7 +27,12 @@ __aicore__ inline void FconvInitOutputBias(
         const uint32_t count = static_cast<uint32_t>(spatial - begin < TILE ? spatial - begin : TILE);
         const int64_t offset = channel * spatial + begin;
         // Match the output dtype before subsequent atomic convolution updates.
-        AscendC::Duplicate(values, static_cast<OutputT>(bias.GetValue(channel)), count);
+        if constexpr (std::is_same<OutputT, bfloat16_t>::value) {
+            // Bisheng does not support a C++ float-to-BF16 scalar cast on 910B.
+            AscendC::Duplicate(values, AscendC::Cast(bias.GetValue(channel)), count);
+        } else {
+            AscendC::Duplicate(values, static_cast<OutputT>(bias.GetValue(channel)), count);
+        }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(eventId);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(eventId);
         AscendC::DataCopy(output[offset], values, count);
