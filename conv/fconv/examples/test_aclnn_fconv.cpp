@@ -25,6 +25,7 @@
 #include <vector>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include "mstx/ms_tools_ext.h"
 
@@ -426,31 +427,31 @@ int aclnnFconvTest(
             const float rtol = dataType == ACL_FLOAT ? 1e-3f : (dataType == ACL_FLOAT16 ? 2e-2f : 5e-2f);
             int64_t match = 0;
             int64_t mismatch = 0;
-            int64_t zeros_mismatch = 0;
+            double maxAbsError = 0.0;
+            double squaredErrorSum = 0.0;
             for (int64_t i = 0; i < size; ++i) {
                 float a = DecodeValue(resultData[i], dataType);
                 float b = DecodeValue(goldenHost[i], dataType);
                 float diff = std::fabs(a - b);
+                // Measure every output entry, including entries within tolerance.
+                const double absError = std::isfinite(a) && std::isfinite(b)
+                    ? std::fabs(static_cast<double>(a) - static_cast<double>(b))
+                    : std::numeric_limits<double>::infinity();
+                if (absError > maxAbsError) maxAbsError = absError;
+                squaredErrorSum += absError * absError;
                 if (!std::isfinite(a) || !std::isfinite(b) || diff > atol + rtol * std::fabs(b)) {
-                    if (mismatch < 50) { // print only a few
-                        LOG_PRINT("Mismatch at %ld: fconv=%.6f  baseline=%.6f  diff=%.6f\n", i, a, b, diff);
-                    }
-                    const float zero_tol = 1e-6f;
-                    if (std::fabs(a) < zero_tol) {
-                        ++zeros_mismatch;
-                    }
                     ++mismatch;
                 } else {
                     ++match;
                 }
             }
-            if (mismatch == 0) {
-                std::cout << "Correctness check PASSED" << std::endl;
-            } else {
-                passed = false;
-                std::cout << "Correctness check FAILED (" << mismatch << " mismatches, " << match
-                        << " matches, " << zeros_mismatch << " zero-mismatches)" << std::endl;
-            }
+            const double mismatchPercent = size == 0 ? 0.0 : 100.0 * static_cast<double>(mismatch) / size;
+            const double l2Error = std::sqrt(squaredErrorSum);
+            if (mismatch != 0) passed = false;
+            std::cout << "Correctness check " << (mismatch == 0 ? "PASSED" : "FAILED")
+                      << " (" << mismatch << " mismatches (" << mismatchPercent << "%), " << match
+                      << " matches, max abs error=" << maxAbsError << ", L2 error=" << l2Error << ")"
+                      << std::endl;
             ret = aclrtSynchronizeStream(stream);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
         }
