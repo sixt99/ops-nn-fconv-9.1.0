@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-# Source this file before building or running Fconv.
-unset LD_PRELOAD
-export CANN_ROOT="${CANN_ROOT:-/usr/local/Ascend/cann-9.1.0}"
-source "$CANN_ROOT/set_env.sh" || return 1
-export ASCEND_CUSTOM_OPP_PATH="$CANN_ROOT/opp/vendors/custom_nn"
-export LD_LIBRARY_PATH="$ASCEND_CUSTOM_OPP_PATH/op_api/lib:${LD_LIBRARY_PATH:-}"

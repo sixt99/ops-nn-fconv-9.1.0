@@ -7,11 +7,11 @@ import tempfile
 import unittest
 
 
-ENV_SCRIPT = Path(__file__).resolve().parents[1] / 'pytorch/env.sh'
+ENV_SCRIPT = Path(__file__).resolve().parents[1] / 'pytorch/setup.sh'
 
 
 class RuntimeEnvironmentTests(unittest.TestCase):
-    def run_environment(self, preload, cann_exists=True):
+    def run_environment(self, preload, cann_exists=True, device=None):
         with tempfile.TemporaryDirectory() as tmp:
             cann = Path(tmp)
             if cann_exists:
@@ -20,12 +20,15 @@ class RuntimeEnvironmentTests(unittest.TestCase):
                        FCONV_LOG_SHAPES='1', FCONV_REPORT_AT_EXIT='0',
                        TASK_QUEUE_ENABLE='1')
             env.pop('LD_PRELOAD', None)
+            env.pop('ASCEND_RT_VISIBLE_DEVICES', None)
+            if device is not None:
+                env['ASCEND_RT_VISIBLE_DEVICES'] = device
             result = subprocess.run([
                 'bash', '-c',
                 'export LD_PRELOAD="$1"; source "$2" || exit $?; '
                 'printf "%s\\n" "${LD_PRELOAD-}" "$ASCEND_CUSTOM_OPP_PATH" '
                 '"$LD_LIBRARY_PATH" "$TASK_QUEUE_ENABLE" "$FCONV_ENABLE" '
-                '"$FCONV_LOG_SHAPES" "$FCONV_REPORT_AT_EXIT"',
+                '"$FCONV_LOG_SHAPES" "$FCONV_REPORT_AT_EXIT" "$ASCEND_RT_VISIBLE_DEVICES"',
                 'check-runtime-env', preload, str(ENV_SCRIPT),
             ], env=env, text=True, capture_output=True, timeout=10)
             return result, tmp
@@ -39,7 +42,12 @@ class RuntimeEnvironmentTests(unittest.TestCase):
         self.assertEqual(lines[0], '')
         self.assertEqual(lines[1], cann + '/opp/vendors/custom_nn')
         self.assertEqual(lines[2], cann + '/opp/vendors/custom_nn/op_api/lib:/fake/cann/lib')
-        self.assertEqual(lines[3:], ['1', '0', '1', '0'])
+        self.assertEqual(lines[3:], ['1', '0', '1', '0', '0'])
+
+    def test_explicit_device_is_preserved(self):
+        result, _ = self.run_environment('', device='3')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], '3')
 
     def test_space_separated_preloads_are_cleared(self):
         result, _ = self.run_environment('libcust_opapi.so /allocator/libjemalloc.so.2')

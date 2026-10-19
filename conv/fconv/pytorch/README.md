@@ -12,7 +12,7 @@ Fconv's operator package and Python wheel; they do not reinstall CANN or vLLM.
 
 ```bash
 cd /workspace/ops-nn-fconv-9.1.0
-bash conv/fconv/pytorch/reinstall.sh
+bash conv/fconv/pytorch/setup.sh
 ```
 
 ## Run
@@ -20,20 +20,21 @@ bash conv/fconv/pytorch/reinstall.sh
 In each new terminal:
 
 ```bash
-source /workspace/ops-nn-fconv-9.1.0/conv/fconv/pytorch/env.sh
+source /workspace/ops-nn-fconv-9.1.0/conv/fconv/pytorch/setup.sh
 cd /workspace/multimodal-profiling
-ASCEND_RT_VISIBLE_DEVICES=5 bash fconv/run_with_fconv.sh python3 benchmark/run_i2v.py ...
+bash fconv/run_with_fconv.sh python3 benchmark/run_i2v.py ...
 ```
 
-Replace `5` with a free NPU and `...` with your benchmark arguments.
-The environment script clears `LD_PRELOAD`. Do not preload `libcust_opapi.so`:
+Replace `...` with your benchmark arguments. NPU 0 is the default;
+set `ASCEND_RT_VISIBLE_DEVICES` to select another device.
+The setup script clears `LD_PRELOAD`. Do not preload `libcust_opapi.so`:
 it caused Python forkserver signal errors.
 
 ## Check installation
 
 ```bash
 cd /workspace/ops-nn-fconv-9.1.0/conv/fconv/pytorch
-ASCEND_RT_VISIBLE_DEVICES=5 python3 -m unittest discover -s tests
+python3 -m unittest discover -s tests
 ```
 
 Supported Conv3d calls use Fconv; other calls use native convolution.
