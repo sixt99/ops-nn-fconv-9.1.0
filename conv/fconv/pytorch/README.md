@@ -16,6 +16,62 @@ The bridge is currently targeted at and verified structurally against CANN
 ship the C++-extension op-plugin headers, including
 `op_plugin/include/npu_cpp_extension.h`.
 
+## Reinstall Fconv from scratch
+
+Stop existing inference processes first. This workflow rebuilds the Fconv OPP
+and Python wheel; retain the compatible CANN, driver, Torch, TorchNPU and vLLM
+installation. Run it inside the same Python environment used for inference.
+
+The script replaces both `custom_nn` and any obsolete `fconv_nn` package. Use it
+where `custom_nn` is dedicated to Fconv: if that vendor contains other custom
+operators, those operators would also be moved out of the active installation.
+Previous vendor directories and `vendors/config.ini` are backed up under
+`$CANN_ROOT/disabled-vendors/<timestamp>/`. Other vendor directories are retained.
+The repository's `build/`, `build_out/`, and wheel build artifacts are rebuilt.
+Installing to the system CANN directory requires write access (root in the
+tested container).
+
+```bash
+cd /workspace/ops-nn-fconv-9.1.0
+# If you pasted temporary C++ diagnostics during troubleshooting, discard those
+# edits first. These two tracked files already contain the production bridge.
+git restore -- conv/fconv/pytorch/csrc/fconv_op.cpp conv/fconv/pytorch/csrc/fconv_aclnn.cpp
+ASCEND_RT_VISIBLE_DEVICES=5 bash conv/fconv/pytorch/reinstall.sh
+```
+
+The default is CANN `/usr/local/Ascend/cann-9.1.0`, Ascend 910B, and eight build
+jobs. Override with `CANN_ROOT`, `FCONV_SOC`, and `FCONV_BUILD_JOBS` if needed;
+other hardware/software combinations still require their own validation.
+The script first builds both packages, then backs up the installed vendors,
+installs the fresh OPP and wheel, and runs a strict FP32 Fconv+bias test on NPU.
+It prints the installed module location and package versions. If installation
+fails after the backup, the previous files remain at the printed backup path.
+
+## Environment in each new terminal
+
+```bash
+source /workspace/ops-nn-fconv-9.1.0/conv/fconv/pytorch/env.sh
+cd /workspace/multimodal-profiling
+ASCEND_RT_VISIBLE_DEVICES=5 bash fconv/run_with_fconv.sh \
+  python3 benchmark/run_i2v.py ...
+```
+
+`env.sh` sources CANN, selects only `custom_nn` in `ASCEND_CUSTOM_OPP_PATH`, adds
+its API library directory to `LD_LIBRARY_PATH`, and sets `TASK_QUEUE_ENABLE=2`.
+It enables Fconv and exit statistics, and disables shape logging. It removes
+`libcust_opapi.so` entries from `LD_PRELOAD` while retaining unrelated entries
+such as jemalloc. Do not add the custom operator library back to `LD_PRELOAD`:
+doing so caused invalid SIGINT handlers in Python forkserver helpers in the
+tested environment. Select a free physical NPU with `ASCEND_RT_VISIBLE_DEVICES`
+on each command. The scripts do not choose a device for you.
+
+For reproducibility, record the container image digest, driver version, both
+repository commits, the inference-stack commits, and Python package versions.
+The install script changes Fconv packages only, and does not install or upgrade
+the surrounding inference stack.
+
+## Manual wheel build
+
 ```bash
 source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
 cd conv/fconv/pytorch
