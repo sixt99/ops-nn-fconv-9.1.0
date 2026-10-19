@@ -27,21 +27,21 @@ class RuntimeEnvironmentTests(unittest.TestCase):
             ], env=env, text=True, capture_output=True, timeout=10)
             return result, tmp
 
-    def test_custom_preload_removed_and_allocator_preserved(self):
+    def test_preloads_are_cleared(self):
         result, cann = self.run_environment(
             '/old/vendors/custom_nn/op_api/lib/libcust_opapi.so:/allocator/libjemalloc.so.2:'
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
-        self.assertEqual(lines[0], '/allocator/libjemalloc.so.2')
+        self.assertEqual(lines[0], '')
         self.assertEqual(lines[1], cann + '/opp/vendors/custom_nn')
         self.assertEqual(lines[2], cann + '/opp/vendors/custom_nn/op_api/lib:/fake/cann/lib')
         self.assertEqual(lines[3:], ['2', '0'])
 
-    def test_space_separated_preloads_are_filtered(self):
+    def test_space_separated_preloads_are_cleared(self):
         result, _ = self.run_environment('libcust_opapi.so /allocator/libjemalloc.so.2')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines()[0], '/allocator/libjemalloc.so.2')
+        self.assertEqual(result.stdout.splitlines()[0], '')
 
     def test_no_preload_required(self):
         result, _ = self.run_environment('')
@@ -51,7 +51,7 @@ class RuntimeEnvironmentTests(unittest.TestCase):
     def test_missing_cann_fails(self):
         result, _ = self.run_environment('', cann_exists=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('CANN environment missing', result.stderr)
+        self.assertIn('set_env.sh', result.stderr)
 
 
 if __name__ == '__main__':
