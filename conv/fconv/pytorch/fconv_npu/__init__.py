@@ -17,6 +17,8 @@ import torch_npu  # Register and initialize the TorchNPU backend.
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .shape_support import shape_unsupported_reason
+
 
 Triple = tuple[int, int, int]
 _ACL_FORMAT_ND = 2
@@ -177,24 +179,7 @@ def unsupported_reason(
         return "negative_padding"
     if pad != (0, 0, 0):
         return "padding_not_zero"
-    spatial = tuple(input.shape[index] for index in range(2, 5))
-    kernel = tuple(weight.shape[index] for index in range(2, 5))
-    output = tuple(spatial[index] - kernel[index] + 1 for index in range(3))
-    if any(value <= 0 for value in output):
-        return "kernel_larger_than_input"
-
-    if kernel != (1, 1, 1):
-        if kernel[2] != 3:
-            return "direct_kw_not_3"
-        if input.shape[1] % 32:
-            return "direct_cin_unaligned"
-        if weight.shape[0] % 16:
-            return "direct_cout_unaligned"
-        if output[2] < 16 or output[2] % 16:
-            return "direct_wout_unaligned"
-        if spatial[2] > 65535:
-            return "direct_win_too_large"
-    return None
+    return shape_unsupported_reason(input.shape, weight.shape)
 
 
 def fconv3d(
