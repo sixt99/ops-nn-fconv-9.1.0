@@ -20,15 +20,14 @@ bash build.sh --pkg --soc=ascend910b --ops=fconv --vendor_name=custom -j8
 cd "$SCRIPT_DIR"
 python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir dist .
 
-# Back up the old Fconv vendors outside CANN's active directory.
-BACKUP="$CANN_ROOT/disabled-vendors/$(date -u +%Y%m%dT%H%M%S)-$$"
-mkdir -p "$BACKUP"
-for vendor in custom_nn fconv_nn; do
-    if [[ -d "$CANN_ROOT/opp/vendors/$vendor" ]]; then
-        mv -- "$CANN_ROOT/opp/vendors/$vendor" "$BACKUP/"
-    fi
-done
-echo "Previous vendors: $BACKUP"
+# Remove previous Fconv installations and troubleshooting backups.
+rm -rf -- "$CANN_ROOT/opp/vendors/custom_nn" "$CANN_ROOT/opp/vendors/fconv_nn" \
+    "$CANN_ROOT/disabled-vendors" "$CANN_ROOT"/opp/vendors/config.ini.backup-*
+if [[ -f "$CANN_ROOT/opp/vendors/config.ini" ]]; then
+    sed -i -E -e 's/^load_priority=fconv_nn,/load_priority=/' \
+        -e 's/,fconv_nn(,|$)/\1/g' -e 's/^load_priority=fconv_nn$/load_priority=custom_nn/' \
+        "$CANN_ROOT/opp/vendors/config.ini"
+fi
 
 # Install both packages into the active Python/CANN environment.
 unset ASCEND_CUSTOM_OPP_PATH

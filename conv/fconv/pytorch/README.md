@@ -7,8 +7,8 @@ Use the same Python environment for installation and inference.
 
 Stop inference first. Run with write access to CANN. These commands rebuild
 Fconv's operator package and Python wheel; they do not reinstall CANN or vLLM.
-`custom_nn` must contain only Fconv: both old Fconv vendors are moved to
-`$CANN_ROOT/disabled-vendors/` before installation.
+`custom_nn` must contain only Fconv. Setup deletes both previous Fconv vendors
+and the troubleshooting backups, then installs only `custom_nn`. No backups.
 
 ```bash
 cd /workspace/ops-nn-fconv-9.1.0
