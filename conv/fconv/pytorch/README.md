@@ -39,3 +39,15 @@ python3 -m unittest discover -s tests
 
 Supported Conv3d calls use Fconv; other calls use native convolution.
 The final statistics show how many calls used each path.
+
+## Standalone C++ test
+
+From the repository root, after installation:
+
+```bash
+source conv/fconv/pytorch/setup.sh
+bash build.sh --run_example fconv eager cust --vendor_name=custom
+```
+
+This builds and runs `build/test_aclnn_fconv`, comparing Fconv with native
+convolution. See [shape and bias arguments](../examples/README.md).

@@ -1,5 +1,17 @@
 # ops-nn
 
+## Fconv
+
+[Install and run Fconv](conv/fconv/pytorch/README.md). After installation,
+build and run `test_aclnn_fconv` to compare Fconv with native convolution:
+
+```bash
+source conv/fconv/pytorch/setup.sh
+bash build.sh --run_example fconv eager cust --vendor_name=custom
+```
+
+See [standalone test arguments](conv/fconv/examples/README.md) for shapes and bias options.
+
 ## 🔥Latest News
 
 - [2026/03] 开源算子支持下一代芯片：Ascend950PR（[!450](https://gitcode.com/cann/ops-nn/pull/450)）。
