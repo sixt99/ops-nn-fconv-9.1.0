@@ -17,7 +17,8 @@ class RuntimeEnvironmentTests(unittest.TestCase):
             if cann_exists:
                 (cann / 'set_env.sh').write_text('export LD_LIBRARY_PATH=/fake/cann/lib\n')
             env = dict(os.environ, CANN_ROOT=tmp, FCONV_ENABLE='0',
-                       FCONV_LOG_SHAPES='1', FCONV_REPORT_AT_EXIT='0')
+                       FCONV_LOG_SHAPES='1', FCONV_REPORT_AT_EXIT='0',
+                       TASK_QUEUE_ENABLE='1')
             env.pop('LD_PRELOAD', None)
             result = subprocess.run([
                 'bash', '-c',
@@ -38,7 +39,7 @@ class RuntimeEnvironmentTests(unittest.TestCase):
         self.assertEqual(lines[0], '')
         self.assertEqual(lines[1], cann + '/opp/vendors/custom_nn')
         self.assertEqual(lines[2], cann + '/opp/vendors/custom_nn/op_api/lib:/fake/cann/lib')
-        self.assertEqual(lines[3:], ['2', '0', '1', '0'])
+        self.assertEqual(lines[3:], ['1', '0', '1', '0'])
 
     def test_space_separated_preloads_are_cleared(self):
         result, _ = self.run_environment('libcust_opapi.so /allocator/libjemalloc.so.2')
