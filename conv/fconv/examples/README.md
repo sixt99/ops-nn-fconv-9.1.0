@@ -1,8 +1,16 @@
 # Standalone Fconv comparison
 
-Build `test_aclnn_fconv` against the rebuilt operator package, then run it in the
-configured CANN environment, from the repository root. It compares Fconv against native `aclnnConvolution`
-and checks their outputs.
+After installing the operator package, build and run the test:
+
+```bash
+cd /workspace/ops-nn-fconv-9.1.0
+source conv/fconv/pytorch/setup.sh
+bash build.sh --run_example fconv eager cust --vendor_name=custom
+```
+
+This creates `build/test_aclnn_fconv` and runs it with the default shapes.
+It compares Fconv against native `aclnnConvolution` and checks their outputs.
+To run it again with explicit shapes:
 
 ```bash
 # Without bias (also the default when the flag is omitted)
