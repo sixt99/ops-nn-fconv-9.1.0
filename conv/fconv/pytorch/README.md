@@ -47,6 +47,7 @@ From the repository root, after installation:
 ```bash
 source conv/fconv/pytorch/setup.sh
 bash build.sh --run_example fconv eager cust --vendor_name=custom
+./build/test_aclnn_fconv 1,1024,20,42,130 2048,1024,3,3,3 1,2048,18,40,128 fp32 --bias
 ```
 
 This builds and runs `build/test_aclnn_fconv`, comparing Fconv with native

@@ -484,9 +484,9 @@ void PrintShape(const std::string& name, const std::vector<int64_t>& shape)
 
 int main(int argc, char** argv)
 {
-    std::vector<int64_t> shapeInput = {1,128,10,10,66};
-    std::vector<int64_t> shapeWeight = {512,128,3,3,3};
-    std::vector<int64_t> shapeResult = {1,512,8,8,64};
+    std::vector<int64_t> shapeInput = {1,1024,20,42,130};
+    std::vector<int64_t> shapeWeight = {2048,1024,3,3,3};
+    std::vector<int64_t> shapeResult = {1,2048,18,40,128};
 
 
     std::string dtypeName = "fp32";

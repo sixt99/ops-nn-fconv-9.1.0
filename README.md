@@ -8,6 +8,7 @@ build and run `test_aclnn_fconv` to compare Fconv with native convolution:
 ```bash
 source conv/fconv/pytorch/setup.sh
 bash build.sh --run_example fconv eager cust --vendor_name=custom
+./build/test_aclnn_fconv 1,1024,20,42,130 2048,1024,3,3,3 1,2048,18,40,128 fp32 --bias
 ```
 
 See [standalone test arguments](conv/fconv/examples/README.md) for shapes and bias options.
