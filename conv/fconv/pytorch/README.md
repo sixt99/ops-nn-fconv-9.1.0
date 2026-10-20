@@ -7,6 +7,8 @@ Use the same Python environment for installation and inference.
 
 Stop inference first. Run with write access to CANN. These commands rebuild
 Fconv's operator package and Python wheel; they do not reinstall CANN or vLLM.
+Setup also builds and runs the standalone native/Fconv comparison with its
+default shapes, leaving `build/test_aclnn_fconv` ready for benchmarks.
 `custom_nn` must contain only Fconv. Setup deletes both previous Fconv vendors
 and the troubleshooting backups, then installs only `custom_nn`. No backups.
 

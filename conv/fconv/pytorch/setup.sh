@@ -36,3 +36,7 @@ export ASCEND_CUSTOM_OPP_PATH="$CANN_ROOT/opp/vendors/custom_nn"
 cd /tmp
 python3 -m pip uninstall -y fconv-npu
 python3 -m pip install --force-reinstall --no-deps "$SCRIPT_DIR"/dist/fconv_npu-*.whl
+
+# Build and run the standalone comparison against the newly installed operator.
+cd "$REPO_ROOT"
+bash build.sh --run_example fconv eager cust --vendor_name=custom
