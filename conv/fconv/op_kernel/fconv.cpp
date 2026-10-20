@@ -57,19 +57,51 @@ __aicore__ inline void LoadFusedHoutWoutTile(
     AscendC::LoadData2DParams params = baseParams;
     params.dstGap = static_cast<uint16_t>(nFractalCount - 1);
 
-    uint32_t cursor = tileBegin;
-    const uint32_t tileEnd = tileBegin + tileN;
-    uint32_t nFractal = 0;
-    while (cursor < tileEnd) {
-        const uint32_t outputRow = cursor / wout;
-        const uint32_t fragmentEnd = tileEnd < (outputRow + 1) * wout ? tileEnd : (outputRow + 1) * wout;
-        const uint32_t diagonal = dominantDiagonal * hin + outputRow + kh - diagHBase;
-
-        for (; cursor < fragmentEnd; cursor += 16, ++nFractal) {
-            const uint32_t fragmentWidthOffset = cursor - outputRow * wout;
-            const uint32_t srcOffset =
-                (kPart * bKBlocks * b1ChannelStride + diagonal * win + fragmentWidthOffset + kw) * BLOCK_COLS;
+    // Compute the first address once, then walk the padded input rows.
+    // In particular, Wout=16 advances one input row per fractal without
+    // another division or a nested row loop between LoadData instructions.
+    uint32_t column = tileBegin % wout;
+    const uint32_t diagonal = dominantDiagonal * hin + tileBegin / wout + kh - diagHBase;
+    uint32_t srcOffset =
+        (kPart * bKBlocks * b1ChannelStride + diagonal * win + column + kw) * BLOCK_COLS;
+    if (wout == 16) {
+        // Each fractal is a complete output row: all source addresses are
+        // independent fixed-stride offsets, with no row-boundary branches.
+#pragma unroll
+        for (uint32_t nFractal = 0; nFractal < 8; ++nFractal) {
+            if (nFractal < nFractalCount) {
+                AscendC::LoadData(
+                    dst[nFractal * BLOCK_ELEMENTS], src[srcOffset + nFractal * win * BLOCK_COLS], params);
+            }
+        }
+        return;
+    }
+#pragma unroll
+    for (uint32_t nFractal = 0; nFractal < 8; ++nFractal) {
+        if (nFractal < nFractalCount) {
             AscendC::LoadData(dst[nFractal * BLOCK_ELEMENTS], src[srcOffset], params);
+            column += 16;
+            srcOffset += 16 * BLOCK_COLS;
+            if (column == wout) {
+                column = 0;
+                srcOffset += (win - wout) * BLOCK_COLS;
+            }
+        }
+    }
+}
+
+// M is at most 128 and a multiple of 16. Issue its L1 -> L0A
+// fractals as one unrolled burst, retaining guards for output-channel tails.
+template <typename T>
+__aicore__ inline void LoadFconvATile(
+    const AscendC::LocalTensor<T>& dst, const AscendC::LocalTensor<T>& src,
+    const AscendC::LoadData2DParams& params, uint32_t mBlocks, uint32_t halfK)
+{
+    constexpr uint32_t BLOCK_ELEMENTS = 16 * 32 / sizeof(T);
+#pragma unroll
+    for (uint32_t mi = 0; mi < 8; ++mi) {
+        if (mi < mBlocks) {
+            AscendC::LoadData(dst[mi * 16 * halfK], src[mi * BLOCK_ELEMENTS], params);
         }
     }
 }
@@ -256,8 +288,6 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             constexpr uint32_t A1_SLOT_ELEMENTS = 128 * CIN_TILE_SIZE;
             constexpr uint32_t CHANNEL_BLOCK = 32 / sizeof(InputT);
             constexpr uint32_t BLOCK_ROWS = 16;
-            constexpr uint32_t BLOCK_COLS = 32 / sizeof(InputT);
-            constexpr uint32_t BLOCK_ELEMENTS = BLOCK_ROWS * BLOCK_COLS;
             constexpr int64_t A1_RESERVED_BYTES = A1_SLOT_COUNT * A1_SLOT_ELEMENTS * sizeof(WeightT);
             const int64_t B1_RESERVED_BYTES = static_cast<int64_t>(l1Bytes) - A1_RESERVED_BYTES;
 
@@ -277,6 +307,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
             const uint32_t maxBElements = static_cast<uint32_t>(cinSize * b1ChannelStride);
             // Two equal B slots hold the two K halves for at most 128 output positions.
             constexpr uint32_t OUTPUT_TILE_SIZE = 128;
+            static_assert(OUTPUT_TILE_SIZE <= 128, "The unrolled L0B loader supports at most eight fractals.");
             const uint32_t bSlotElements = static_cast<uint32_t>(cinSize / 2 * OUTPUT_TILE_SIZE);
             const uint32_t cHalfElements = static_cast<uint32_t>(l0cBytes / (2 * sizeof(float)));
 
@@ -595,10 +626,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                                     if (!currentTilePrefetched) {
                                         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(a1Ready[0]);
                                         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(aReusable[0]);
-                                        for (uint32_t mi = 0; mi < mBlocks; ++mi) {
-                                            AscendC::LoadData(
-                                                a2Local[mi * BLOCK_ROWS * halfK], a1Local[mi * BLOCK_ELEMENTS], loadA);
-                                        }
+                                        LoadFconvATile(a2Local, a1Local, loadA, mBlocks, halfK);
                                         const uint32_t firstSpatialBegin = static_cast<uint32_t>(firstRowBegin * Wout);
                                         const uint32_t firstSpatialEnd = static_cast<uint32_t>(firstRowEnd * Wout);
                                         const uint16_t firstN = static_cast<uint16_t>(
@@ -740,11 +768,9 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                                                             aReusable[nextPart]);
                                                         const uint32_t a1Offset =
                                                             nextKw * A1_SLOT_ELEMENTS + nextPart * M * halfK;
-                                                        for (uint32_t mi = 0; mi < mBlocks; ++mi) {
-                                                            AscendC::LoadData(
-                                                                a2Local[nextPart * M * halfK + mi * BLOCK_ROWS * halfK],
-                                                                a1Local[a1Offset + mi * BLOCK_ELEMENTS], loadA);
-                                                        }
+                                                        LoadFconvATile(
+                                                            a2Local[nextPart * M * halfK], a1Local[a1Offset],
+                                                            loadA, mBlocks, halfK);
 
                                                         LoadFusedHoutWoutTile(
                                                             b2Local[nextPart * bSlotElements], b1Local, loadB, nextPart,
@@ -850,11 +876,8 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                                                         AscendC::LoadData2DParams nextLoadA = loadA;
                                                         const uint32_t nextMBlocks = nextM >> 4;
                                                         nextLoadA.srcStride = static_cast<uint16_t>(nextMBlocks);
-                                                        for (uint32_t mi = 0; mi < nextMBlocks; ++mi) {
-                                                            AscendC::LoadData(
-                                                                a2Local[mi * BLOCK_ROWS * halfK],
-                                                                a1Local[mi * BLOCK_ELEMENTS], nextLoadA);
-                                                        }
+                                                        LoadFconvATile(
+                                                            a2Local, a1Local, nextLoadA, nextMBlocks, halfK);
                                                         const uint32_t nextSpatialBegin =
                                                             static_cast<uint32_t>(nextRowBegin * Wout);
                                                         const uint32_t nextSpatialEnd =

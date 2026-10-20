@@ -27,7 +27,7 @@ for expression in (
     "loadB.dstGap=0;",
     "loadB.ifTranspose=false;",
     "constuint32_tbKBlocks=halfK/CHANNEL_BLOCK;",
-    "constuint32_tsrcOffset=(kPart*bKBlocks*b1ChannelStride+diagonal*win+fragmentWidthOffset+kw)*BLOCK_COLS;",
+    "uint32_tsrcOffset=(kPart*bKBlocks*b1ChannelStride+diagonal*win+column+kw)*BLOCK_COLS;",
     "mm.cmatrixInitVal=kw==0&&kPart==0;",
     "constint64_tfusedRows=Din*Hin;",
     "constint64_tdiagonalGroupCount=(fusedRows+numDiag-1)/numDiag;",

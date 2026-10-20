@@ -23,7 +23,7 @@ for expression in (
     "a2Local[kPart*M*halfK]",
     "b2Local[kPart*bSlotElements]",
     "nextKw*A1_SLOT_ELEMENTS+nextPart*M*halfK",
-    "a1Local[a1Offset+mi*BLOCK_ELEMENTS]",
+    "LoadFconvATile(a2Local[nextPart*M*halfK],a1Local[a1Offset],loadA,mBlocks,halfK);",
     "WaitFlag<AscendC::HardEvent::M_MTE1>(aReusable[0])",
     "SetFlag<AscendC::HardEvent::MTE1_M>(aReady[0])",
     "WaitFlag<AscendC::HardEvent::MTE1_M>(aReady[kPart])",
