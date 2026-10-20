@@ -43,7 +43,8 @@ template<class T> void check() {
         }
     }
     // B1 is [K/C0, slab rows, Win, C0]; L0B is [halfK/C0, N/16, 16, C0].
-    for(unsigned wout: {16u,32u,48u,64u,96u,112u,128u,224u,240u,256u}) {
+    for(unsigned wout: {16u,32u,48u,64u,80u,96u,112u,128u,
+                        144u,160u,176u,192u,208u,224u,240u,256u}) {
         const unsigned win=wout+2, hin=13, dominant=2, slabBase=23;
         const unsigned stride=((20*win+15)/16)*16, halfK=32, kb=halfK/c0;
         auto src=buffer<T>(2*kb*stride*c0);

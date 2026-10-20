@@ -64,14 +64,16 @@ __aicore__ inline void LoadFusedHoutWoutTile(
     const uint32_t diagonal = dominantDiagonal * hin + tileBegin / wout + kh - diagHBase;
     uint32_t srcOffset =
         (kPart * bKBlocks * b1ChannelStride + diagonal * win + column + kw) * BLOCK_COLS;
-    if (wout == 16) {
-        // Each fractal is a complete output row: all source addresses are
-        // independent fixed-stride offsets, with no row-boundary branches.
+    if (wout == 16 || column + tileN <= wout) {
+        // Wout=16 advances one input row per fractal. A tile contained in
+        // one output row advances 16 positions instead, for any Wout.
+        // Both cases have independent addresses and no boundary branches.
+        const uint32_t fractalStride = (wout == 16 ? win : 16) * BLOCK_COLS;
 #pragma unroll
         for (uint32_t nFractal = 0; nFractal < 8; ++nFractal) {
             if (nFractal < nFractalCount) {
                 AscendC::LoadData(
-                    dst[nFractal * BLOCK_ELEMENTS], src[srcOffset + nFractal * win * BLOCK_COLS], params);
+                    dst[nFractal * BLOCK_ELEMENTS], src[srcOffset + nFractal * fractalStride], params);
             }
         }
         return;
