@@ -92,14 +92,29 @@ __aicore__ inline void LoadFusedHoutWoutTile(
     }
 }
 
-// M is at most 128 and a multiple of 16. Issue its L1 -> L0A
-// fractals as one unrolled burst, retaining guards for output-channel tails.
+// Keep the same L0A layout while using the smaller M/K fractal dimension
+// as the number of LoadData calls. Both dimensions are at most eight.
 template <typename T>
 __aicore__ inline void LoadFconvATile(
     const AscendC::LocalTensor<T>& dst, const AscendC::LocalTensor<T>& src,
     const AscendC::LoadData2DParams& params, uint32_t mBlocks, uint32_t halfK)
 {
     constexpr uint32_t BLOCK_ELEMENTS = 16 * 32 / sizeof(T);
+    const uint32_t kBlocks = halfK / (32 / sizeof(T));
+    if (kBlocks < mBlocks) {
+        AscendC::LoadData2DParams alongM = params;
+        alongM.repeatTimes = static_cast<uint8_t>(mBlocks);
+        alongM.srcStride = 1;
+        alongM.dstGap = static_cast<uint16_t>(kBlocks - 1);
+#pragma unroll
+        for (uint32_t ki = 0; ki < 8; ++ki) {
+            if (ki < kBlocks) {
+                AscendC::LoadData(
+                    dst[ki * BLOCK_ELEMENTS], src[ki * mBlocks * BLOCK_ELEMENTS], alongM);
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (uint32_t mi = 0; mi < 8; ++mi) {
         if (mi < mBlocks) {

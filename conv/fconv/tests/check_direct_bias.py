@@ -92,6 +92,14 @@ int main() {
     }
     for(int cores:{1,3,40}) for(bool bias:{false,true})
         check<float>(32,16,4,5,48,2,cores,bias,false,true);
+    // Non-power-of-two K fractal counts exercise the alternate A traversal;
+    // Cout=144 also takes the original traversal for the 16-channel M tail.
+    for(bool bias:{false,true}) for(int width:{16,48}) {
+        check<float>(96,144,3,3,width,2,3,bias);
+        check<bfloat16_t>(96,144,3,3,width,2,3,bias);
+    }
+    for(bool bias:{false,true})
+        check<bfloat16_t>(288,144,3,3,16,2,3,bias);
     // Exercise the real bias initialization across full/tail chunks and the measured
     // spatial plane size, with more workers than tasks as well as many tasks.
     for(int workers:{1,3,40}) for(int spatial:{16,48,4096,4112,92160}) {
@@ -114,7 +122,7 @@ int main() {
         for(auto& family:AscendC::tokens) for(unsigned token:family) assert(token==0);
     }
     std::cout<<"PASS: 15 broadcast initialization cases, chunk tails, 92160-position planes, and 1/3/40 workers\n";
-    std::cout<<"PASS: 86 actual main direct-branch cases, with/without bias, split reductions, slabs, tails and multicore coverage\n";
+    std::cout<<"PASS: 96 actual direct-branch cases, with/without bias, both A traversals, split reductions, slabs, tails and multicore coverage\n";
 }
 '''
 with tempfile.TemporaryDirectory(prefix='fconv_bias_direct_') as tmp:

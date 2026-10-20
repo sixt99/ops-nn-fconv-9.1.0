@@ -22,8 +22,7 @@ template<class T> AscendC::LocalTensor<T> buffer(unsigned size) {
 template<class T> void check() {
     constexpr unsigned c0 = 32 / sizeof(T), fractal = 16 * c0;
     // A1 is [K/C0, M, C0]; L0A is [M/16, halfK/C0, 16, C0].
-    for(unsigned m=16; m<=128; m+=16) for(unsigned halfK: {16u,32u,64u,128u}) {
-        if(halfK > 256 / sizeof(T)) continue;
+    for(unsigned m=16; m<=128; m+=16) for(unsigned halfK=16;halfK<=256/sizeof(T);halfK+=16) {
         auto src=buffer<T>(m*halfK*2);
         for(unsigned i=0;i<src.size();++i) src.at(i)=T(int(i%251)-125);
         AscendC::LoadData2DParams p{};
@@ -32,7 +31,7 @@ template<class T> void check() {
             auto dst=buffer<T>(m*halfK+32);
             unsigned issued=AscendC::pipelineClock[1][1];
             LoadFconvATile(dst,src[part*m*halfK],p,m/16,halfK);
-            assert(AscendC::pipelineClock[1][1]-issued==m/16);
+            assert(AscendC::pipelineClock[1][1]-issued==std::min(m/16,halfK/c0));
             for(unsigned mi=0;mi<m;++mi) for(unsigned k=0;k<halfK;++k) {
                 unsigned di=(mi/16)*16*halfK+(k/c0)*fractal+(mi%16)*c0+k%c0;
                 unsigned si=((part*halfK/c0+k/c0)*m+mi)*c0+k%c0;
