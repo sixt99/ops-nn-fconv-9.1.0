@@ -31,3 +31,8 @@ With no shapes supplied, the input, weight and output shapes above are used. Exi
 invocations remain bias-free. Throughput uses the existing convolution FLOP
 formula for both bias settings. A failed or non-finite correctness comparison
 returns a nonzero exit status.
+
+The experimental BF16 preprocessing branch also supports
+`--preprocess-only=input|weights|both` and three runtime-selectable weight
+transpose implementations. See [preprocessing comparisons and tile sweeps](../benchmark/PREPROCESSING.md)
+for installation requirements and the benchmark runner.

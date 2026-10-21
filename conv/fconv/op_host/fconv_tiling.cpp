@@ -67,6 +67,20 @@ uint32_t GetFconvBlockDim()
     return static_cast<uint32_t>(parsedValue);
 }
 
+// Experiments are selected during host tiling, so one installed binary can
+// benchmark both paths. Invalid tile overrides leave the capacity-safe default.
+uint32_t GetPreprocessTile(const char* name, uint32_t fallback, uint32_t alignment)
+{
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') return fallback;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || parsed == 0 ||
+        parsed > fallback || parsed % alignment != 0) return fallback;
+    return static_cast<uint32_t>(parsed);
+}
+
 int64_t GetShapeElementCount(const gert::StorageShape *shape)
 {
     if (shape == nullptr) {
@@ -180,6 +194,18 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
     }
 
     const bool isPointwise = tilingData.Kd == 1 && tilingData.Kh == 1 && tilingData.Kw == 1;
+    const char* benchmarkStage = std::getenv("FCONV_BENCH_PREPROCESS");
+    if (benchmarkStage != nullptr && *benchmarkStage != '\0') {
+        if (std::strcmp(benchmarkStage, "input") == 0) tilingData.preprocessBenchmark = 1;
+        else if (std::strcmp(benchmarkStage, "weights") == 0) tilingData.preprocessBenchmark = 2;
+        else if (std::strcmp(benchmarkStage, "both") == 0) tilingData.preprocessBenchmark = 3;
+        else {
+            OP_LOGE(context->GetNodeName(), "Invalid FCONV_BENCH_PREPROCESS (input, weights, both).");
+            return ge::GRAPH_FAILED;
+        }
+        OP_CHECK_IF(isPointwise, OP_LOGE(context->GetNodeName(),
+                    "Preprocessing benchmark requires non-pointwise convolution."), return ge::GRAPH_FAILED);
+    }
     const uint32_t tilingKey = isPointwise ?
         FCONV_POINTWISE_MATMUL_TILING_KEY : FCONV_DIRECT_TILING_KEY;
     OP_CHECK_IF(isPointwise &&
@@ -265,6 +291,8 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
         tilingData.inputPackSpatialTile = static_cast<uint32_t>(
             std::min<uint64_t>(std::min<uint64_t>(packSpatialFromUb, 255u * c0),
                                (inputSpatial + c0 - 1u) / c0 * c0));
+        tilingData.inputPackSpatialTile = GetPreprocessTile(
+            "FCONV_PACK_SPATIAL_TILE", tilingData.inputPackSpatialTile, static_cast<uint32_t>(c0));
         OP_CHECK_IF(tilingData.inputPackSpatialTile == 0,
                     OP_LOGE(context->GetNodeName(), "UB capacity is unavailable or too small for input packing."),
                     return ge::GRAPH_FAILED);
@@ -289,6 +317,46 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
             tilingData.weightTransposeChannelTile = static_cast<uint32_t>(
                 std::min<uint64_t>(std::min<uint64_t>(channelsFromUb, 4080u),
                                    (channelPairs + 15u) / 16u * 16u));
+        }
+        // Experimental branch default: contiguous input DMA for 16-bit 3x3x3
+        // filters. Keep the existing path for FP32 and other filter shapes.
+        const char* transposeMode = std::getenv("FCONV_WEIGHT_TRANSPOSE");
+        const bool gatherSupported = elementBytes == 2 && weightTaps == 27;
+        bool useGather = gatherSupported;
+        bool fullOffsetTable = false;
+        if (transposeMode != nullptr && *transposeMode != '\0') {
+            if (std::strcmp(transposeMode, "baseline") == 0) useGather = false;
+            else if (std::strcmp(transposeMode, "gather") == 0 ||
+                     std::strcmp(transposeMode, "gather-table") == 0) {
+                OP_CHECK_IF(!gatherSupported, OP_LOGE(context->GetNodeName(),
+                    "Gather weight transpose requires 16-bit 27-tap weights."), return ge::GRAPH_FAILED);
+                useGather = true;
+                fullOffsetTable = std::strcmp(transposeMode, "gather-table") == 0;
+            } else {
+                OP_LOGE(context->GetNodeName(), "Invalid FCONV_WEIGHT_TRANSPOSE (baseline, gather, gather-table).");
+                return ge::GRAPH_FAILED;
+            }
+        }
+        if (useGather) {
+            // Two raw + two output tiles, plus one reusable uint32 offset row.
+            const uint64_t bytesPerChannel = 4u * weightTaps * elementBytes +
+                (fullOffsetTable ? weightTaps : 1u) * sizeof(uint32_t);
+            const uint64_t channelsFromUb = tilingData.ubBytes / bytesPerChannel / 16u * 16u;
+            const uint64_t channelPairs = static_cast<uint64_t>(tilingData.Cout) * tilingData.Cin;
+            tilingData.weightTransposeChannelTile = static_cast<uint32_t>(
+                std::min<uint64_t>(std::min<uint64_t>(channelsFromUb,
+                                      fullOffsetTable ? (255u * 128u / weightTaps / 16u * 16u) : 4080u),
+                                   (channelPairs + 15u) / 16u * 16u));
+            tilingData.weightTransposeMode = fullOffsetTable ? 2 : 1;
+        }
+        tilingData.weightTransposeChannelTile = GetPreprocessTile(
+            "FCONV_TRANSPOSE_CHANNEL_TILE", tilingData.weightTransposeChannelTile, 16);
+        OP_CHECK_IF(tilingData.weightTransposeChannelTile == 0,
+                    OP_LOGE(context->GetNodeName(), "UB too small for weight transpose."), return ge::GRAPH_FAILED);
+        if (std::getenv("FCONV_PREPROCESS_REPORT") != nullptr) {
+            std::printf("Fconv preprocessing config: mode=%u input_tile=%u weight_tile=%u\n",
+                        tilingData.weightTransposeMode, tilingData.inputPackSpatialTile,
+                        tilingData.weightTransposeChannelTile);
         }
     }
     const struct {
