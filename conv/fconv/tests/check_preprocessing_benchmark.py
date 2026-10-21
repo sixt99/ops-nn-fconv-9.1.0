@@ -1,4 +1,4 @@
-"""Check that the hardware runner rejects errors and compares the intended paths."""
+"""Check stage/tile measurements, exit handling, and explicit shape forwarding."""
 import csv
 import os
 import importlib.util
@@ -22,12 +22,12 @@ def result(stdout, code=0):
 
 
 class BenchmarkTests(unittest.TestCase):
-    config = 'Fconv preprocessing config: mode=0 input_tile=1536 weight_tile=768\n'
+    config = 'Fconv preprocessing config: input_tile=1536 weight_tile=880\n'
 
     def test_stage_timing(self):
         us, tiles = bench.parse_sample(result(self.config + 'Fconv preprocessing time: 0.123 ms\n'), 'weights')
         self.assertAlmostEqual(us, 123)
-        self.assertEqual(tiles, (0, 1536, 768))
+        self.assertEqual(tiles, (1536, 880))
 
     def test_only_expected_full_correctness_exit_is_accepted(self):
         text = self.config + 'Fconv time: 0.5 ms\nCorrectness check FAILED (42 mismatches\n'
@@ -42,13 +42,13 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.parse_sample(result(text), 'full')
 
-    def test_variant_selection(self):
-        self.assertEqual([v.algorithm for v in bench.variants('fp32', 'weights', False)],
-                         ['baseline', 'gather', 'gather-table'])
-        self.assertEqual([v.algorithm for v in bench.variants('bf16', 'input', False)], ['baseline'])
-        self.assertEqual([v.algorithm for v in bench.variants('bf16', 'weights', False)],
-                         ['baseline', 'gather', 'gather-table'])
-        self.assertGreater(len(bench.variants('bf16', 'both', True)), 3)
+    def test_tile_selection(self):
+        for dtype in ['bf16', 'fp16', 'fp32']:
+            for stage in ['input', 'weights', 'both', 'full']:
+                self.assertEqual(bench.variants(dtype, stage, False), [bench.Variant()])
+            self.assertEqual(len(bench.variants(dtype, 'both', True)), 7)
+            self.assertEqual(len(bench.variants(dtype, 'input', True)), 4)
+            self.assertEqual(len(bench.variants(dtype, 'weights', True)), 4)
 
     def test_end_to_end_collection_with_fake_device_process(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -56,67 +56,61 @@ class BenchmarkTests(unittest.TestCase):
             exe = root / 'fake_example'
             exe.write_text('''#!/usr/bin/env python3
 import os, sys
-mode={'baseline':0,'gather':1,'gather-table':2}[os.environ['FCONV_WEIGHT_TRANSPOSE']]
 assert 'FCONV_BENCH_PREPROCESS' not in os.environ
-print(f'Fconv preprocessing config: mode={mode} input_tile=1536 weight_tile=512')
+pack=os.environ.get('FCONV_PACK_SPATIAL_TILE','1536')
+weight=os.environ.get('FCONV_TRANSPOSE_CHANNEL_TILE','880')
+print(f'Fconv preprocessing config: input_tile={pack} weight_tile={weight}')
+time=0.5 if weight=='128' else 1.0
 if any(a.startswith('--preprocess-only=') for a in sys.argv):
-    print(f'Fconv preprocessing time: {1/(mode+1)} ms')
+    print(f'Fconv preprocessing time: {time} ms')
 else:
-    print(f'Fconv time: {1/(mode+1)} ms')
+    print(f'Fconv time: {time} ms')
     print('Correctness check FAILED (123 mismatches')
     sys.exit(32)
 ''')
             exe.chmod(0o755)
-            output = root / 'comparison.csv'
-            run = subprocess.run([sys.executable, str(BENCHMARK / 'benchmark_preprocessing.py'),
-                                  '--exe', str(exe), '--samples', '1', '--output', str(output)],
-                                 capture_output=True, text=True, timeout=30)
+            output = root / 'measurements.csv'
+            command = [sys.executable, str(BENCHMARK / 'benchmark_preprocessing.py'),
+                       '--exe', str(exe), '--samples', '1', '--sweep', '--output', str(output)]
+            run = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             with output.open() as stream:
                 rows = list(csv.DictReader(stream))
-            self.assertEqual(len(rows), 40)
+            self.assertEqual(len(rows), 88)
             for row in rows:
-                expected = {'baseline':1, 'gather':2, 'gather-table':3}[row['variant'].split('-p')[0]]
-                self.assertAlmostEqual(float(row['speedup']), expected)
+                self.assertAlmostEqual(float(row['speedup']), 2 if row['variant']=='pauto-w128' else 1)
             with output.with_suffix('.samples.csv').open() as stream:
                 raw = list(csv.DictReader(stream))
-            self.assertEqual(len(raw), 40)
+            self.assertEqual(len(raw), 88)
             self.assertTrue(all(Path(row['log']).is_file() for row in raw))
-            # A run must never overwrite previous experiment artifacts.
-            again = subprocess.run([sys.executable, str(BENCHMARK / 'benchmark_preprocessing.py'),
-                                    '--exe', str(exe), '--samples', '1', '--output', str(output)],
-                                   capture_output=True, text=True, timeout=30)
+            again = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(again.returncode, 0)
 
-
-    def test_shell_comparison_preserves_shapes_and_handles_failure(self):
+    def test_shell_runner_preserves_shapes_and_handles_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            exe = root / 'fake example'
+            exe = Path(tmp) / 'fake example'
             exe.write_text('''#!/usr/bin/env python3
 import os, sys
 assert sys.argv[1:5] == ['1,1024,20,42,130', '2048,1024,3,3,3', '1,2048,18,40,128', 'fp32']
 assert sys.argv[5] in ['--no-bias','--bias']
 assert 'FCONV_BENCH_PREPROCESS' not in os.environ
 assert os.environ['FCONV_PREPROCESS_REPORT']=='1'
-mode=os.environ['FCONV_WEIGHT_TRANSPOSE']
-print('EXEC '+mode+' '+sys.argv[5])
-if os.environ.get('FAIL_GATHER') and mode=='gather': sys.exit(106)
+print('EXEC '+sys.argv[5])
+if os.environ.get('FAIL_RUN'): sys.exit(106)
 sys.exit(32)
 ''')
             exe.chmod(0o755)
-            command = ['bash', str(BENCHMARK / 'compare_transpose.sh'), 'fp32',
+            command = ['bash', str(BENCHMARK / 'run_fconv.sh'), 'fp32',
                        '1,1024,20,42,130', '2048,1024,3,3,3', '1,2048,18,40,128']
             env = dict(os.environ, FCONV_EXE=str(exe), FCONV_BENCH_PREPROCESS='weights')
             run = subprocess.run(command, env=env, text=True, capture_output=True, timeout=30)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertEqual([line for line in run.stdout.splitlines() if line.startswith('EXEC ')],
-                             [f'EXEC {mode} {bias}' for mode in ['baseline','gather','gather-table']
-                              for bias in ['--no-bias','--bias']])
-            run = subprocess.run(command, env=dict(env, FAIL_GATHER='1'), text=True,
+                             ['EXEC --no-bias', 'EXEC --bias'])
+            run = subprocess.run(command, env=dict(env, FAIL_RUN='1'), text=True,
                                  capture_output=True, timeout=30)
             self.assertEqual(run.returncode, 106)
-            self.assertNotIn('gather-table', run.stdout)
+            self.assertNotIn('EXEC --bias', run.stdout)
             self.assertIn('Execution failed', run.stderr)
 
 

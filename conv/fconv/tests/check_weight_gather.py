@@ -147,7 +147,6 @@ template<class T> void Gather(LocalTensor<T> dst,LocalTensor<T> src,LocalTensor<
 '''
 TEST = r'''
 #include "fconv_weight_gather.h"
-#include "fconv_weight_transpose.h"
 #include "fconv_input_pack.h"
 #include <iostream>
 uint16_t bitsAt(uint32_t i){
@@ -169,54 +168,40 @@ template<class T> void FillBits(std::vector<T>& values){
     }
 }
 template<class T> unsigned CheckWeights(){
-    constexpr uint32_t c0=32/sizeof(T);
     unsigned cases=0;
     for(uint64_t channels:{1,7,15,16,17,127,128,129,512,768,1024,4096})
     for(uint32_t taps:{3u,9u,27u,63u})for(uint32_t tile:{16u,128u,352u,448u,512u,592u,880u,1200u})
-    for(uint32_t blocks:{1u,3u,20u,24u})for(uint32_t subs:{1u,2u})for(uint64_t prefix:{0,7,49})for(bool table:{false,true}){
-        // Production only selects complete 27-tap filters; retain other
-        // legal helper cases without pretending an overflowing Gather is valid.
-        if(table && tile*taps>255u*(256u/sizeof(T)))continue;
+    for(uint32_t blocks:{1u,3u,20u,24u})for(uint32_t subs:{1u,2u})for(uint64_t prefix:{0,7,49}){
         std::vector<T> src(channels*taps),dst(src.size());
         FillBits(src);
         AscendC::blocks=blocks;AscendC::subblocks=subs;
-        AscendC::ubCapacity=4*tile*taps*sizeof(T)+tile*4*(table?taps:1);
+        AscendC::ubCapacity=4*tile*taps*sizeof(T)+tile*4;
         AscendC::writes.assign(src.size(),0);AscendC::outputBase=reinterpret_cast<uint8_t*>(dst.data());
         AscendC::loads=0;AscendC::readBytes=0;AscendC::bulkOnly=true;
         for(unsigned w=0;w<blocks*subs;++w){AscendC::workerId=w;AscendC::TPipe pipe;
             FconvWeightGather<T> op;
-            op.Run(pipe,{src.data(),src.size()},{dst.data(),dst.size()},channels,taps,tile,prefix,table);
+            op.Run(pipe,{src.data(),src.size()},{dst.data(),dst.size()},channels,taps,tile,prefix);
             assert(!AscendC::pending);}
         assert(AscendC::loads==(channels+tile-1)/tile);
         assert(AscendC::readBytes==src.size()*sizeof(T));
-        for(size_t c=0;c<channels;++c)for(unsigned t=0;t<taps;++t){
-            assert(std::memcmp(&dst[t*channels+c],&src[c*taps+t],sizeof(T))==0);assert(AscendC::writes[t*channels+c]==1);}
-        // Also execute the original transpose with the same tile and
-        // compare every output bit, including channel tails and special encodings.
-        std::fill(dst.begin(),dst.end(),T{});AscendC::writes.assign(src.size(),0);
-        AscendC::bulkOnly=false;uint32_t tapTile=(taps+c0-1)/c0*c0;
-        AscendC::ubCapacity=4*tile*tapTile*sizeof(T);
-        for(unsigned w=0;w<blocks*subs;++w){AscendC::workerId=w;AscendC::TPipe pipe;
-            FconvWeightTranspose<T> op;
-            op.Run(pipe,{src.data(),src.size()},{dst.data(),dst.size()},channels,taps,tapTile,tile,prefix);}
         for(size_t c=0;c<channels;++c)for(unsigned t=0;t<taps;++t){
             assert(std::memcmp(&dst[t*channels+c],&src[c*taps+t],sizeof(T))==0);assert(AscendC::writes[t*channels+c]==1);}
         ++cases;
     }
     // Real reported weight sizes, natural production tiles, and smaller
     // production tiles. Reuse queue slots repeatedly and check all elements.
-    for(uint64_t channels:{512ull*1024,1024ull*1024,2048ull*1024})for(bool table:{false,true}){
+    for(uint64_t channels:{512ull*1024,1024ull*1024,2048ull*1024}){
         constexpr uint32_t taps=27;
-        const uint32_t tile=table?(sizeof(T)==2?592:352):(sizeof(T)==2?880:448);
+        const uint32_t tile=sizeof(T)==2?880:448;
         std::vector<T> src(channels*taps),dst(src.size());
         FillBits(src);
         AscendC::blocks=20;AscendC::subblocks=2;
-        AscendC::ubCapacity=4*tile*taps*sizeof(T)+tile*4*(table?taps:1);
+        AscendC::ubCapacity=4*tile*taps*sizeof(T)+tile*4;
         AscendC::writes.assign(src.size(),0);AscendC::outputBase=reinterpret_cast<uint8_t*>(dst.data());
         AscendC::loads=0;AscendC::readBytes=0;AscendC::bulkOnly=true;
         for(unsigned worker=0;worker<40;++worker){
             AscendC::workerId=worker;AscendC::TPipe pipe;FconvWeightGather<T> op;
-            op.Run(pipe,{src.data(),src.size()},{dst.data(),dst.size()},channels,taps,tile,192,table);}
+            op.Run(pipe,{src.data(),src.size()},{dst.data(),dst.size()},channels,taps,tile,192);}
         assert(AscendC::loads==(channels+tile-1)/tile && AscendC::readBytes==src.size()*sizeof(T));
         for(uint64_t c=0;c<channels;++c)for(unsigned t=0;t<taps;++t){
             assert(std::memcmp(&dst[t*channels+c],&src[c*taps+t],sizeof(T))==0 && AscendC::writes[t*channels+c]==1);}

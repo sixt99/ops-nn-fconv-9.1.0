@@ -18,7 +18,6 @@
 #include "lib/matmul_intf.h"
 #include "kernel_operator.h"
 #include "fconv_input_pack.h"
-#include "fconv_weight_transpose.h"
 #include "fconv_weight_gather.h"
 #include "fconv_bias.h"
 #include "fconv_output_init.h"
@@ -290,18 +289,10 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                 if (static_cast<uint64_t>(AscendC::GetBlockIdx()) < inputPackTasks) {
                     pipe.Reset();
                 }
-                if (tilingData.weightTransposeMode != 0) {
-                    FconvWeightGather<WeightT> transpose;
-                    transpose.Run(pipe, weightsGm, weightsTransposedGm,
-                                  static_cast<uint64_t>(Cout) * Cin, static_cast<uint32_t>(weightTaps),
-                                  tilingData.weightTransposeChannelTile, inputPackTasks,
-                                  tilingData.weightTransposeMode == 2);
-                } else {
-                    FconvWeightTranspose<WeightT> transpose;
-                    transpose.Run(pipe, weightsGm, weightsTransposedGm, static_cast<uint64_t>(Cout) * Cin,
-                                  weightTaps, tilingData.weightTransposeTapTile,
-                                  tilingData.weightTransposeChannelTile, inputPackTasks);
-                }
+                FconvWeightGather<WeightT> transpose;
+                transpose.Run(pipe, weightsGm, weightsTransposedGm,
+                              static_cast<uint64_t>(Cout) * Cin, static_cast<uint32_t>(weightTaps),
+                              tilingData.weightTransposeChannelTile, inputPackTasks);
             }
         }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Fconv preprocessing paths in one installed build, using ACL events.
+"""Measure Fconv preprocessing stages and tile sizes using ACL events.
 
 Each sample is a fresh process (avoids environment-sensitive tiling-cache reuse).
 Raw logs, individual timings, and medians are kept beside the output CSV.
@@ -23,28 +23,26 @@ DEFAULT_CASES = [
     ((1, 1024, 3, 66, 66), (512, 1024, 3, 3, 3), (1, 512, 1, 64, 64)),
 ]
 TIME = re.compile(r'^Fconv (?:preprocessing )?time:\s*([\d.eE+-]+) ms\s*$', re.M)
-CONFIG = re.compile(r'Fconv preprocessing config: mode=(\d+) input_tile=(\d+) weight_tile=(\d+)')
+CONFIG = re.compile(r'Fconv preprocessing config: input_tile=(\d+) weight_tile=(\d+)')
 FAILURE = re.compile(r'Correctness check FAILED \((\d+) mismatches')
 
 
 @dataclass(frozen=True)
 class Variant:
-    algorithm: str
     pack_tile: int = 0
     weight_tile: int = 0
 
     @property
     def name(self):
-        return f'{self.algorithm}-p{self.pack_tile or "auto"}-w{self.weight_tile or "auto"}'
+        return f'p{self.pack_tile or "auto"}-w{self.weight_tile or "auto"}'
 
 
 def variants(dtype, stage, sweep):
-    algorithms = ['baseline'] if stage == 'input' else ['baseline', 'gather', 'gather-table']
-    result = [Variant(a) for a in algorithms]
+    result = [Variant()]
     if sweep and stage in ('weights', 'both', 'full'):
-        result += [Variant(a, weight_tile=t) for a, t in itertools.product(algorithms, [128, 256, 512])]
+        result += [Variant(weight_tile=t) for t in [128, 256, 512]]
     if sweep and stage in ('input', 'both', 'full'):
-        result += [Variant(a, pack_tile=t) for a, t in itertools.product(algorithms, [256, 512, 1024])]
+        result += [Variant(pack_tile=t) for t in [256, 512, 1024]]
     return result
 
 
@@ -82,15 +80,13 @@ def main():
     cases = read_shape_cases(args.shapes_file) if args.shapes_file else DEFAULT_CASES
     if not cases:
         parser.error('No shapes found')
-    if any(w[2:] != (3, 3, 3) for _, w, _ in cases):
-        parser.error('This comparison requires 3x3x3 filters for both gather candidates.')
     log_dir = args.output.with_suffix('.logs')
     log_dir.mkdir(parents=True, exist_ok=False)
     raw_path = args.output.with_suffix('.samples.csv')
-    fields = ['case', 'dtype', 'stage', 'variant', 'sample', 'time_us', 'mode',
+    fields = ['case', 'dtype', 'stage', 'variant', 'sample', 'time_us',
               'input_tile', 'weight_tile', 'mismatches', 'return_code', 'log']
     env_base = os.environ.copy()
-    for key in ['FCONV_BENCH_PREPROCESS', 'FCONV_WEIGHT_TRANSPOSE',
+    for key in ['FCONV_BENCH_PREPROCESS',
                 'FCONV_PACK_SPATIAL_TILE', 'FCONV_TRANSPOSE_CHANNEL_TILE']:
         env_base.pop(key, None)
     env_base['FCONV_PREPROCESS_REPORT'] = '1'
@@ -99,8 +95,7 @@ def main():
         for dtype, stage in itertools.product(args.dtypes, args.stages):
             for variant in variants(dtype, stage, args.sweep):
                 tasks += [(ci, case, dtype, stage, variant, sample) for sample in range(args.samples)]
-    # Alternate/interleave the implementations instead of timing all baselines
-    # before all candidates. Fixed seed keeps execution order reproducible.
+    # Interleave stage/tile samples with a reproducible execution order.
     random.Random(42).shuffle(tasks)
     records = []
     with raw_path.open('x', newline='') as stream:
@@ -109,7 +104,7 @@ def main():
         for ci, case, dtype, stage, variant, sample in tasks:
             label = f'case{ci}-{dtype}-{stage}-{variant.name}-{sample}'
             log_path = log_dir / f'{label}.txt'
-            env = dict(env_base, FCONV_WEIGHT_TRANSPOSE=variant.algorithm)
+            env = env_base.copy()
             if variant.pack_tile:
                 env['FCONV_PACK_SPATIAL_TILE'] = str(variant.pack_tile)
             if variant.weight_tile:
@@ -125,15 +120,12 @@ def main():
             log_path.write_text(f'Command: {command!r}\nVariant: {variant!r}\n'
                                 f'Return code: {result.returncode}\n{result.stdout}\nSTDERR:\n{result.stderr}')
             try:
-                us, (mode, pack_tile, weight_tile) = parse_sample(result, stage)
+                us, (pack_tile, weight_tile) = parse_sample(result, stage)
             except RuntimeError as error:
                 raise RuntimeError(f'{error} Log: {log_path}') from error
-            expected_mode = {'baseline': 0, 'gather': 1, 'gather-table': 2}[variant.algorithm]
-            if mode != expected_mode:
-                raise RuntimeError(f'Wrong installed implementation: wanted mode {expected_mode}, got {mode}; {log_path}')
             failure = FAILURE.search(result.stdout)
             record = dict(case=ci, dtype=dtype, stage=stage, variant=variant.name, sample=sample,
-                          time_us=us, mode=mode, input_tile=pack_tile, weight_tile=weight_tile,
+                          time_us=us, input_tile=pack_tile, weight_tile=weight_tile,
                           mismatches=int(failure[1]) if failure else '', return_code=result.returncode, log=str(log_path))
             records.append(record)
             writer.writerow(record)
@@ -143,7 +135,7 @@ def main():
     summary = []
     for ci, dtype, stage in itertools.product(range(len(cases)), args.dtypes, args.stages):
         rows = [r for r in records if (r['case'], r['dtype'], r['stage']) == (ci, dtype, stage)]
-        baseline = statistics.median(r['time_us'] for r in rows if r['variant'] == Variant('baseline').name)
+        baseline = statistics.median(r['time_us'] for r in rows if r['variant'] == Variant().name)
         for name in sorted({r['variant'] for r in rows}):
             group = [r for r in rows if r['variant'] == name]
             median = statistics.median(r['time_us'] for r in group)
@@ -165,7 +157,7 @@ def main():
     print(f'Saved medians: {args.output}; samples: {raw_path}; raw logs: {log_dir}')
     for row in summary:
         print(f"case{row['case']} {row['dtype']:4s} {row['stage']:7s} {row['variant']:30s} "
-              f"{row['median_us']:9.2f} us  {row['speedup']:.3f}x baseline")
+              f"{row['median_us']:9.2f} us  {row['speedup']:.3f}x default tiles")
 
 
 if __name__ == '__main__':

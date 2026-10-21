@@ -67,8 +67,7 @@ uint32_t GetFconvBlockDim()
     return static_cast<uint32_t>(parsedValue);
 }
 
-// Experiments are selected during host tiling, so one installed binary can
-// benchmark both paths. Invalid tile overrides leave the capacity-safe default.
+// Invalid benchmark tile overrides leave the capacity-safe default.
 uint32_t GetPreprocessTile(const char* name, uint32_t fallback, uint32_t alignment)
 {
     const char* value = std::getenv(name);
@@ -296,69 +295,27 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
         OP_CHECK_IF(tilingData.inputPackSpatialTile == 0,
                     OP_LOGE(context->GetNodeName(), "UB capacity is unavailable or too small for input packing."),
                     return ge::GRAPH_FAILED);
-        // After the input packer's TPipe reset, the weight transpose can reuse the
-        // full UB: two input buffers + two output buffers per AIV. Start with 128
-        // channel rows; tap pitch is one 32-byte C0 block.
-        const uint64_t transposeBytesPerTap = 4u * 128u * elementBytes;
+        // After input packing resets TPipe, gather reuses the full UB:
+        // two raw tiles, two output tiles, and one reusable uint32 offset row.
         const uint64_t weightTaps = static_cast<uint64_t>(tilingData.Kd) * tilingData.Kh * tilingData.Kw;
-        const uint64_t alignedTaps = (weightTaps + c0 - 1u) / c0 * c0;
-        const uint64_t tapsFromUb = tilingData.ubBytes / transposeBytesPerTap / c0 * c0;
-        tilingData.weightTransposeTapTile = static_cast<uint32_t>(
-            std::min<uint64_t>(std::min<uint64_t>(tapsFromUb, alignedTaps), 255u * c0));
-        OP_CHECK_IF(weightTaps > 1 && tilingData.weightTransposeTapTile == 0,
-                    OP_LOGE(context->GetNodeName(), "UB capacity is unavailable or too small for weight transpose."),
+        OP_CHECK_IF(weightTaps > 4095u,
+                    OP_LOGE(context->GetNodeName(), "Weight tap count exceeds the output DMA block limit."),
                     return ge::GRAPH_FAILED);
-        // Expand the channel tile to use the remaining UB on each AIV. Keep
-        // 16-row transpose alignment and DataCopyPad's 4095-block limit.
-        if (tilingData.weightTransposeTapTile > 0) {
-            const uint64_t channelPairs = static_cast<uint64_t>(tilingData.Cout) * tilingData.Cin;
-            const uint64_t channelsFromUb = tilingData.ubBytes /
-                (4u * elementBytes * tilingData.weightTransposeTapTile) / 16u * 16u;
-            tilingData.weightTransposeChannelTile = static_cast<uint32_t>(
-                std::min<uint64_t>(std::min<uint64_t>(channelsFromUb, 4080u),
-                                   (channelPairs + 15u) / 16u * 16u));
-        }
-        // Experimental branch default: contiguous input DMA for 16-bit 3x3x3
-        // filters. FP32 can opt in; retain its original default until measured.
-        const char* transposeMode = std::getenv("FCONV_WEIGHT_TRANSPOSE");
-        const bool gatherSupported = weightTaps == 27;
-        bool useGather = elementBytes == 2 && gatherSupported;
-        bool fullOffsetTable = false;
-        if (transposeMode != nullptr && *transposeMode != '\0') {
-            if (std::strcmp(transposeMode, "baseline") == 0) useGather = false;
-            else if (std::strcmp(transposeMode, "gather") == 0 ||
-                     std::strcmp(transposeMode, "gather-table") == 0) {
-                OP_CHECK_IF(!gatherSupported, OP_LOGE(context->GetNodeName(),
-                    "Gather weight transpose requires 27-tap weights."), return ge::GRAPH_FAILED);
-                useGather = true;
-                fullOffsetTable = std::strcmp(transposeMode, "gather-table") == 0;
-            } else {
-                OP_LOGE(context->GetNodeName(), "Invalid FCONV_WEIGHT_TRANSPOSE (baseline, gather, gather-table).");
-                return ge::GRAPH_FAILED;
-            }
-        }
-        if (useGather) {
-            // Two raw + two output tiles, plus one reusable uint32 offset row.
-            const uint64_t bytesPerChannel = 4u * weightTaps * elementBytes +
-                (fullOffsetTable ? weightTaps : 1u) * sizeof(uint32_t);
-            const uint64_t channelsFromUb = tilingData.ubBytes / bytesPerChannel / 16u * 16u;
-            const uint64_t channelPairs = static_cast<uint64_t>(tilingData.Cout) * tilingData.Cin;
-            // Gather's count wrapper uses an 8-bit repeat count: 128 elements
-            // per repeat for 16-bit data, but only 64 for FP32/uint32 storage.
-            const uint64_t maxGatherElements = 255u * (256u / elementBytes);
-            tilingData.weightTransposeChannelTile = static_cast<uint32_t>(
-                std::min<uint64_t>(std::min<uint64_t>(channelsFromUb,
-                                      fullOffsetTable ? (maxGatherElements / weightTaps / 16u * 16u) : 4080u),
-                                   (channelPairs + 15u) / 16u * 16u));
-            tilingData.weightTransposeMode = fullOffsetTable ? 2 : 1;
-        }
+        const uint64_t bytesPerChannel = 4u * weightTaps * elementBytes + sizeof(uint32_t);
+        const uint64_t channelsFromUb = tilingData.ubBytes / bytesPerChannel / 16u * 16u;
+        const uint64_t channelPairs = static_cast<uint64_t>(tilingData.Cout) * tilingData.Cin;
+        // Each row Gather stays below the 8-bit repeat-count limit for both
+        // 16-bit (128 lanes) and 32-bit (64 lanes) storage views.
+        tilingData.weightTransposeChannelTile = static_cast<uint32_t>(
+            std::min<uint64_t>(std::min<uint64_t>(channelsFromUb, 4080u),
+                               (channelPairs + 15u) / 16u * 16u));
         tilingData.weightTransposeChannelTile = GetPreprocessTile(
             "FCONV_TRANSPOSE_CHANNEL_TILE", tilingData.weightTransposeChannelTile, 16);
         OP_CHECK_IF(tilingData.weightTransposeChannelTile == 0,
                     OP_LOGE(context->GetNodeName(), "UB too small for weight transpose."), return ge::GRAPH_FAILED);
         if (std::getenv("FCONV_PREPROCESS_REPORT") != nullptr) {
-            std::printf("Fconv preprocessing config: mode=%u input_tile=%u weight_tile=%u\n",
-                        tilingData.weightTransposeMode, tilingData.inputPackSpatialTile,
+            std::printf("Fconv preprocessing config: input_tile=%u weight_tile=%u\n",
+                        tilingData.inputPackSpatialTile,
                         tilingData.weightTransposeChannelTile);
         }
     }
