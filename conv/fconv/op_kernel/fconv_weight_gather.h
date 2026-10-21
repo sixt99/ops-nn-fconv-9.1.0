@@ -6,12 +6,13 @@
 #define FCONV_WEIGHT_GATHER_H
 
 #include "kernel_operator.h"
+#include <type_traits>
 
-// [Cout * Cin, taps] -> [taps, Cout * Cin], preserving all 16 input bits.
+// [Cout * Cin, taps] -> [taps, Cout * Cin], preserving all input bits.
 // Unlike the vnchwconv path, this reads a whole contiguous channel tile in
 // one DMA block. Gather directly produces tap-major rows: no per-channel
 // padding, intermediate padded matrix, or second vector transpose is needed.
-// The caller restricts this path to 16-bit inputs and a short, complete filter.
+// The caller restricts this path to 16/32-bit inputs and a short, complete filter.
 template <typename T>
 class FconvWeightGather {
 public:
@@ -20,7 +21,9 @@ public:
                               uint32_t taps, uint32_t channelTile, uint64_t precedingTasks,
                               bool fullOffsetTable = false)
     {
-        static_assert(sizeof(T) == 2, "Bulk weight gather requires 16-bit storage");
+        static_assert(sizeof(T) == 2 || sizeof(T) == 4, "Bulk weight gather requires 16/32-bit storage");
+        using GatherT = std::conditional_t<sizeof(T) == 2, half, uint32_t>;
+        constexpr uint32_t ELEMENTS_PER_BLOCK = 32 / sizeof(T);
         src_ = src;
         dst_ = dst;
         channels_ = channels;
@@ -61,22 +64,23 @@ public:
             const uint64_t base = task * channelTile;
             const uint32_t count = static_cast<uint32_t>(
                 channels - base < channelTile ? channels - base : channelTile);
-            const uint32_t pitch = (count + 15u) / 16u * 16u;
+            const uint32_t pitch = (count + ELEMENTS_PER_BLOCK - 1u) /
+                ELEMENTS_PER_BLOCK * ELEMENTS_PER_BLOCK;
             auto input = inputQueue_.template DeQue<T>();
             auto output = outputQueue_.template AllocTensor<T>();
             auto byteOffsets = offsets.template ReinterpretCast<uint32_t>();
             if (fullOffsetTable && count == channelTile) {
                 // One Gather call per tile instead of one per tap. This uses
                 // more UB for offsets; benchmark both variants on the target.
-                AscendC::Gather(output.template ReinterpretCast<half>(),
-                                input.template ReinterpretCast<half>(), byteOffsets,
+                AscendC::Gather(output.template ReinterpretCast<GatherT>(),
+                                input.template ReinterpretCast<GatherT>(), byteOffsets,
                                 static_cast<uint32_t>(0), count * taps);
             } else {
                 for (uint32_t tap = 0; tap < taps; ++tap) {
-                    // half is a storage view: Gather performs no floating-point
-                    // arithmetic, so BF16, NaNs, and signed zeros retain their bits.
-                    AscendC::Gather(output[tap * pitch].template ReinterpretCast<half>(),
-                                    input.template ReinterpretCast<half>(), byteOffsets,
+                    // GatherT is a storage view: no floating-point arithmetic,
+                    // so FP32/BF16 NaNs and signed zeros retain their bits.
+                    AscendC::Gather(output[tap * pitch].template ReinterpretCast<GatherT>(),
+                                    input.template ReinterpretCast<GatherT>(), byteOffsets,
                                     tap * sizeof(T), count);
                 }
             }

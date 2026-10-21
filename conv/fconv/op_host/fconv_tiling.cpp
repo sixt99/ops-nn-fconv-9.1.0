@@ -319,17 +319,17 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                                    (channelPairs + 15u) / 16u * 16u));
         }
         // Experimental branch default: contiguous input DMA for 16-bit 3x3x3
-        // filters. Keep the existing path for FP32 and other filter shapes.
+        // filters. FP32 can opt in; retain its original default until measured.
         const char* transposeMode = std::getenv("FCONV_WEIGHT_TRANSPOSE");
-        const bool gatherSupported = elementBytes == 2 && weightTaps == 27;
-        bool useGather = gatherSupported;
+        const bool gatherSupported = weightTaps == 27;
+        bool useGather = elementBytes == 2 && gatherSupported;
         bool fullOffsetTable = false;
         if (transposeMode != nullptr && *transposeMode != '\0') {
             if (std::strcmp(transposeMode, "baseline") == 0) useGather = false;
             else if (std::strcmp(transposeMode, "gather") == 0 ||
                      std::strcmp(transposeMode, "gather-table") == 0) {
                 OP_CHECK_IF(!gatherSupported, OP_LOGE(context->GetNodeName(),
-                    "Gather weight transpose requires 16-bit 27-tap weights."), return ge::GRAPH_FAILED);
+                    "Gather weight transpose requires 27-tap weights."), return ge::GRAPH_FAILED);
                 useGather = true;
                 fullOffsetTable = std::strcmp(transposeMode, "gather-table") == 0;
             } else {
@@ -343,9 +343,12 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                 (fullOffsetTable ? weightTaps : 1u) * sizeof(uint32_t);
             const uint64_t channelsFromUb = tilingData.ubBytes / bytesPerChannel / 16u * 16u;
             const uint64_t channelPairs = static_cast<uint64_t>(tilingData.Cout) * tilingData.Cin;
+            // Gather's count wrapper uses an 8-bit repeat count: 128 elements
+            // per repeat for 16-bit data, but only 64 for FP32/uint32 storage.
+            const uint64_t maxGatherElements = 255u * (256u / elementBytes);
             tilingData.weightTransposeChannelTile = static_cast<uint32_t>(
                 std::min<uint64_t>(std::min<uint64_t>(channelsFromUb,
-                                      fullOffsetTable ? (255u * 128u / weightTaps / 16u * 16u) : 4080u),
+                                      fullOffsetTable ? (maxGatherElements / weightTaps / 16u * 16u) : 4080u),
                                    (channelPairs + 15u) / 16u * 16u));
             tilingData.weightTransposeMode = fullOffsetTable ? 2 : 1;
         }

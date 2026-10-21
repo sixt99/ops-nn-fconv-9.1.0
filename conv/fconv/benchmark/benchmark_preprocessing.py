@@ -39,7 +39,7 @@ class Variant:
 
 
 def variants(dtype, stage, sweep):
-    algorithms = ['baseline'] if dtype == 'fp32' or stage == 'input' else ['baseline', 'gather', 'gather-table']
+    algorithms = ['baseline'] if stage == 'input' else ['baseline', 'gather', 'gather-table']
     result = [Variant(a) for a in algorithms]
     if sweep and stage in ('weights', 'both', 'full'):
         result += [Variant(a, weight_tile=t) for a, t in itertools.product(algorithms, [128, 256, 512])]

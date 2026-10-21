@@ -290,19 +290,12 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                 if (static_cast<uint64_t>(AscendC::GetBlockIdx()) < inputPackTasks) {
                     pipe.Reset();
                 }
-                if constexpr (sizeof(WeightT) == 2) {
-                    if (tilingData.weightTransposeMode != 0) {
-                        FconvWeightGather<WeightT> transpose;
-                        transpose.Run(pipe, weightsGm, weightsTransposedGm,
-                                      static_cast<uint64_t>(Cout) * Cin, static_cast<uint32_t>(weightTaps),
-                                      tilingData.weightTransposeChannelTile, inputPackTasks,
-                                      tilingData.weightTransposeMode == 2);
-                    } else {
-                        FconvWeightTranspose<WeightT> transpose;
-                        transpose.Run(pipe, weightsGm, weightsTransposedGm, static_cast<uint64_t>(Cout) * Cin,
-                                      weightTaps, tilingData.weightTransposeTapTile,
-                                      tilingData.weightTransposeChannelTile, inputPackTasks);
-                    }
+                if (tilingData.weightTransposeMode != 0) {
+                    FconvWeightGather<WeightT> transpose;
+                    transpose.Run(pipe, weightsGm, weightsTransposedGm,
+                                  static_cast<uint64_t>(Cout) * Cin, static_cast<uint32_t>(weightTaps),
+                                  tilingData.weightTransposeChannelTile, inputPackTasks,
+                                  tilingData.weightTransposeMode == 2);
                 } else {
                     FconvWeightTranspose<WeightT> transpose;
                     transpose.Run(pipe, weightsGm, weightsTransposedGm, static_cast<uint64_t>(Cout) * Cin,
