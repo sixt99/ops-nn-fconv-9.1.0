@@ -18,7 +18,7 @@
 #include "lib/matmul_intf.h"
 #include "kernel_operator.h"
 #include "fconv_input_pack.h"
-#include "fconv_weight_transpose.h"
+#include "fconv_weight_gather.h"
 #include "fconv_bias.h"
 #include "fconv_output_init.h"
 #include <type_traits>
@@ -223,36 +223,38 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
 
         // Initialize GM with bias (rounded to OutputT), or zero, before atomic reduction.
         if ASCEND_IS_AIV {
-            constexpr uint32_t ZERO_TILE_ELEMS = 8192;
-            AscendC::LocalMemAllocator<AscendC::Hardware::UB> ubAllocator;
-            AscendC::LocalTensor<OutputT> initUb = ubAllocator.Alloc<OutputT>(ZERO_TILE_ELEMS);
-            if (tilingData.hasBias) {
-                FconvInitOutputBiasFromStorage(initUb, outputGm, bias, tilingData.biasIsFp32, Cout, gemmN,
-                    AscendC::GetBlockIdx(), AscendC::GetBlockNum() * AscendC::GetSubBlockNum());
-            } else {
-                AscendC::Duplicate(initUb, static_cast<OutputT>(0), ZERO_TILE_ELEMS);
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            if (tilingData.preprocessBenchmark == 0) {
+                constexpr uint32_t ZERO_TILE_ELEMS = 8192;
+                AscendC::LocalMemAllocator<AscendC::Hardware::UB> ubAllocator;
+                AscendC::LocalTensor<OutputT> initUb = ubAllocator.Alloc<OutputT>(ZERO_TILE_ELEMS);
+                if (tilingData.hasBias) {
+                    FconvInitOutputBiasFromStorage(initUb, outputGm, bias, tilingData.biasIsFp32, Cout, gemmN,
+                        AscendC::GetBlockIdx(), AscendC::GetBlockNum() * AscendC::GetSubBlockNum());
+                } else {
+                    AscendC::Duplicate(initUb, static_cast<OutputT>(0), ZERO_TILE_ELEMS);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
 
-                const int64_t totalOutputElems = gemmM * gemmN;
-                const int64_t totalVecCores = AscendC::GetBlockNum() * AscendC::GetSubBlockNum();
-                const int64_t coreLinear = AscendC::GetBlockIdx();
-                for (int64_t outBase = coreLinear * ZERO_TILE_ELEMS; outBase < totalOutputElems;
-                     outBase += totalVecCores * ZERO_TILE_ELEMS) {
-                    const int64_t remain = totalOutputElems - outBase;
-                    const uint32_t copyElems = static_cast<uint32_t>(remain > ZERO_TILE_ELEMS ? ZERO_TILE_ELEMS : remain);
-                    AscendC::DataCopyExtParams zeroCopyParams;
-                    zeroCopyParams.blockCount = 1;
-                    zeroCopyParams.blockLen = copyElems * sizeof(OutputT);
-                    zeroCopyParams.srcStride = 0;
-                    zeroCopyParams.dstStride = 0;
-                    zeroCopyParams.rsv = 0;
-                    AscendC::DataCopyPad(outputGm[outBase], initUb, zeroCopyParams);
+                    const int64_t totalOutputElems = gemmM * gemmN;
+                    const int64_t totalVecCores = AscendC::GetBlockNum() * AscendC::GetSubBlockNum();
+                    const int64_t coreLinear = AscendC::GetBlockIdx();
+                    for (int64_t outBase = coreLinear * ZERO_TILE_ELEMS; outBase < totalOutputElems;
+                         outBase += totalVecCores * ZERO_TILE_ELEMS) {
+                        const int64_t remain = totalOutputElems - outBase;
+                        const uint32_t copyElems = static_cast<uint32_t>(remain > ZERO_TILE_ELEMS ? ZERO_TILE_ELEMS : remain);
+                        AscendC::DataCopyExtParams zeroCopyParams;
+                        zeroCopyParams.blockCount = 1;
+                        zeroCopyParams.blockLen = copyElems * sizeof(OutputT);
+                        zeroCopyParams.srcStride = 0;
+                        zeroCopyParams.dstStride = 0;
+                        zeroCopyParams.rsv = 0;
+                        AscendC::DataCopyPad(outputGm[outBase], initUb, zeroCopyParams);
+                    }
                 }
+                // Finish reading the initialization buffer before the transpose reuses its storage.
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             }
-            // Finish reading the initialization buffer before the transpose reuses its storage.
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         }
 
         AscendC::TPipe pipe;
@@ -273,30 +275,33 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
         AscendC::GlobalTensor<InputT> inputPackedGm;
         inputPackedGm.SetGlobalBuffer(inputPacked, N * Cin * Din * Hin * Win);
         if ASCEND_IS_AIV {
-            uint64_t inputPackTasks;
-            {
+            uint64_t inputPackTasks = 0;
+            if (tilingData.preprocessBenchmark != 2) {
                 FconvInputPack<InputT> inputPack;
                 inputPackTasks = inputPack.Run(
                     pipe, inputGm, inputPackedGm, static_cast<uint64_t>(N), static_cast<uint64_t>(Cin),
                     static_cast<uint64_t>(Din) * Hin * Win, tilingData.inputPackSpatialTile);
             }
-            if (weightTaps > 1) {
+            if (weightTaps > 1 && tilingData.preprocessBenchmark != 1) {
                 // Only workers that owned input tiles initialized this TPipe.
                 // Reclaim their UB before the independent weight task; idle
                 // workers can enter it without paying for a redundant reset.
                 if (static_cast<uint64_t>(AscendC::GetBlockIdx()) < inputPackTasks) {
                     pipe.Reset();
                 }
-                FconvWeightTranspose<WeightT> weightTranspose;
-                weightTranspose.Run(
-                    pipe, weightsGm, weightsTransposedGm, static_cast<uint64_t>(Cout) * Cin, weightTaps,
-                    tilingData.weightTransposeTapTile, tilingData.weightTransposeChannelTile, inputPackTasks);
+                FconvWeightGather<WeightT> transpose;
+                transpose.Run(pipe, weightsGm, weightsTransposedGm,
+                              static_cast<uint64_t>(Cout) * Cin, static_cast<uint32_t>(weightTaps),
+                              tilingData.weightTransposeChannelTile, inputPackTasks);
             }
         }
 
         // Outside both guards, before AIC reads the weights.
         // Also completes output initialization on all participating AIVs.
         AscendC::SyncAll<false>();
+        if (tilingData.preprocessBenchmark != 0) {
+            return; // Explicit benchmark mode: no output initialization or convolution.
+        }
 
         // AIV work is complete; only AIC allocates cube buffers and runs the convolution.
         if ASCEND_IS_AIC {

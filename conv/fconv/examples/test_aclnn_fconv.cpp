@@ -24,6 +24,7 @@
 #include <cmath>
 #include <vector>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -383,6 +384,21 @@ int aclnnFconvTest(
         // 4. （固定写法）同步等待任务执行结束
         ret = aclrtSynchronizeStream(stream);
         CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
+        // Explicit preprocessing microbenchmark: leave output untouched and
+        // report no convolution throughput or native/correctness comparison.
+        const char* preprocessStage = std::getenv("FCONV_BENCH_PREPROCESS");
+        if (preprocessStage != nullptr && *preprocessStage != '\0') {
+            if (iter == kNumIters - 1) {
+                float elapsedMs = 0.0f;
+                ACL_CHECK(aclrtEventElapsedTime(&elapsedMs, startEvent, stopEvent));
+                std::cout << "Fconv preprocessing stage: " << preprocessStage << "\n";
+                std::cout << "Fconv preprocessing time: " << elapsedMs << " ms\n";
+                ACL_CHECK(aclrtDestroyEvent(startEvent));
+                ACL_CHECK(aclrtDestroyEvent(stopEvent));
+                return ACL_SUCCESS;
+            }
+            continue;
+        }
         // 5. 获取输出的值，将device侧内存上的结果拷贝至host侧，需要根据具体API的接口定义修改
         auto size = GetShapeSize(shapeResult);
         std::vector<T> resultData(size, EncodeValue<T>(0.0f, dataType));
@@ -504,6 +520,13 @@ int main(int argc, char** argv)
             matchingBias = true;
         } else if (argument == "--bias-dtype=fp32") {
             matchingBias = false;
+        } else if (argument.rfind("--preprocess-only=", 0) == 0) {
+            const std::string stage = argument.substr(std::strlen("--preprocess-only="));
+            if (stage != "input" && stage != "weights" && stage != "both") {
+                std::cerr << "Expected --preprocess-only=input|weights|both\n";
+                return 1;
+            }
+            if (setenv("FCONV_BENCH_PREPROCESS", stage.c_str(), 1) != 0) return 1;
         } else if (argument == "--zero-input") {
             zeroInput = true;
         } else if (argument == "--no-bias") {
@@ -511,7 +534,7 @@ int main(int argc, char** argv)
         } else if (argument == "--help" || argument == "-h") {
             std::cout << "Usage: " << argv[0]
                       << " [<N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout>]"
-                      << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching] [--zero-input]\n"
+                      << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching] [--zero-input] [--preprocess-only=input|weights|both]\n"
                       << "Bias is disabled by default; --bias uses input-dtype [Cout] bias unless --bias-dtype=fp32 is supplied.\n";
             return 0;
         } else if (argument.rfind("--", 0) == 0) {

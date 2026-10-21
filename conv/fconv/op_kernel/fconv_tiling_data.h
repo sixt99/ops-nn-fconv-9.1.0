@@ -43,7 +43,7 @@ struct FconvTilingData {
     uint64_t l0cBytes;
     uint64_t ubBytes;
     uint32_t inputPackSpatialTile;
-    uint32_t weightTransposeTapTile;
     uint32_t weightTransposeChannelTile;
+    uint32_t preprocessBenchmark; // 0: convolution, 1: input, 2: weights, 3: both (no convolution).
 };
 #endif

@@ -127,7 +127,18 @@ with tempfile.TemporaryDirectory(prefix='fconv_example_bias_') as tmp:
         result=subprocess.run([str(executable),'1,32,1,1,16','16,32,1,1,1','1,16,1,1,16','--bias'],
                               env={**env,'FCONV_TEST_BAD_BASELINE':bad},text=True,capture_output=True)
         assert result.returncode!=0 and 'Correctness check FAILED' in result.stdout
-    for flags in (['--bias','--no-bias'],['--unknown'],['1,2','1,2']):
+    for dtype in ('fp32','fp16','bf16'):
+        for stage in ('input','weights','both'):
+            result=subprocess.run([str(executable),'1,32,3,3,18','16,32,3,3,3','1,16,1,1,16',
+                                   dtype,f'--preprocess-only={stage}'],
+                                  env={**env,'FCONV_TEST_BAD_BASELINE':'nan'},text=True,capture_output=True)
+            assert result.returncode==0, result.stdout+result.stderr
+            assert f'Fconv preprocessing stage: {stage}' in result.stdout
+            assert 'Fconv preprocessing time: 1 ms' in result.stdout
+            assert 'TFLOP/s' not in result.stdout and 'Correctness check' not in result.stdout
+            assert 'Native convolution time' not in result.stdout
+            count+=1
+    for flags in (['--bias','--no-bias'],['--unknown'],['1,2','1,2'],['--preprocess-only=unknown']):
         result=subprocess.run([str(executable),*flags],env=env,capture_output=True)
         assert result.returncode!=0
     result=subprocess.run([str(executable),'--help'],env=env,text=True,capture_output=True)

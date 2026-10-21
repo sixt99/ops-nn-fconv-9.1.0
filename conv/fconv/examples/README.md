@@ -31,3 +31,8 @@ With no shapes supplied, the input, weight and output shapes above are used. Exi
 invocations remain bias-free. Throughput uses the existing convolution FLOP
 formula for both bias settings. A failed or non-finite correctness comparison
 returns a nonzero exit status.
+
+Fconv uses contiguous DMA and row Gather for weight preparation in BF16,
+FP16, and FP32. `--preprocess-only=input|weights|both` measures preparation
+stages separately. See [preprocessing measurements and tile sweeps](../benchmark/PREPROCESSING.md)
+for installation requirements and the benchmark runner.
