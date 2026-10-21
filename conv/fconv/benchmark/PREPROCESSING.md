@@ -165,3 +165,37 @@ Sources inspected:
 If the weight stage improves but the full convolution does not, retain the full
 measurement as the deciding result. If input packing dominates instead, use the
 input tile sweep before attempting an invasive input-layout redesign.
+
+## Follow-up correctness audit
+
+The second audit checked the A2/A3 implementation of the Gather count wrapper,
+not just its mathematical interface. That wrapper stores `count / 128` in an
+8-bit repeat counter for 16-bit operands. The production host tiler already caps
+the full-table tile so `channelTile * 27 <= 255 * 128`; the row variant is capped
+at 4080 channels. Both satisfy the limit. The test model now enforces this limit
+and models the full-repeat/tail split. Generic helper cases outside the supported
+call limits are excluded rather than silently accepted by an idealized model.
+
+Index checks:
+
+- Row mode uses byte offset `2 * (channel * taps + tap)`.
+- Table mode stores that same offset at index `tap * channelTile + channel`.
+- A partial channel tile takes the row-mode fallback, using a tap-row pitch
+  rounded to 16 elements. Output DMA writes only the valid channel count.
+- All tile buffers and offset rows are 32-byte aligned; UB planning includes
+  both double-buffered data queues and the offset table.
+- Input queue reuse follows Gather completion through the queue's vector-to-DMA
+  dependency. Output queue reuse follows output DMA completion. The final
+  MTE3-to-scalar wait precedes the cross-core barrier and cube consumption.
+
+The strengthened host tests passed 12,964 weight-helper cases, including the two
+reported full-sized weight tensors, with bounds/undefined-behavior sanitizers.
+Small cases compare against the original transpose; the large cases check every
+element against the independent logical transpose. Test data now uses mixed
+32-bit hashes plus special BF16 encodings rather than a 16-bit linear sequence
+that repeated every 65,536 elements. The original 9,000 FP32 weight cases,
+271 FP32 input-pack cases, 45 example runs, and five benchmark-runner tests also
+passed; the new helper test additionally covers 108 16-bit input-pack cases.
+
+No production transpose change was required by this audit. Hardware compilation,
+asynchronous execution, and performance remain unverified until the remote run.

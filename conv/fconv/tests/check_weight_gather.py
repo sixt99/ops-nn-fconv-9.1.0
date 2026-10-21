@@ -126,7 +126,18 @@ template<class T> void Adds(LocalTensor<T> dst,LocalTensor<T> src,T value,int32_
     for(int32_t i=0;i<count;++i)dst.set(i,src.get(i)+value);}
 template<class T> void Gather(LocalTensor<T> dst,LocalTensor<T> src,LocalTensor<uint32_t> offsets,uint32_t base,uint32_t count){
     assert(dst.byte%32==0 && src.byte%32==0 && offsets.byte%32==0);
-    for(unsigned i=0;i<count;++i){uint32_t offset=base+offsets.get(i);assert(offset%sizeof(T)==0);
+    // A2/A3's actual count wrapper stores count/128 in uint8_t. The
+    // production host tiler deliberately keeps every call <=255*128.
+    assert(sizeof(T)==2 && count<=255u*128u && base%sizeof(T)==0);
+    const uint8_t repeats=count/128;
+    const unsigned tail=count%128;
+    for(unsigned repeat=0;repeat<repeats;++repeat)for(unsigned lane=0;lane<128;++lane){
+        unsigned i=repeat*128+lane;uint32_t offset=base+offsets.get(i);
+        assert(offset%sizeof(T)==0);dst.set(i,src.get(offset/sizeof(T)));}
+    const unsigned begin=repeats*128;
+    assert((dst.byte+begin*sizeof(T))%32==0 && (offsets.byte+begin*4)%32==0);
+    for(unsigned lane=0;lane<tail;++lane){unsigned i=begin+lane;
+        uint32_t offset=base+offsets.get(i);assert(offset%sizeof(T)==0);
         dst.set(i,src.get(offset/sizeof(T)));}
 }
 }
@@ -136,13 +147,24 @@ TEST = r'''
 #include "fconv_weight_transpose.h"
 #include "fconv_input_pack.h"
 #include <iostream>
+uint16_t bitsAt(uint32_t i){
+    // Unlike a linear uint16 sequence, this does not repeat every 65536
+    // elements and accidentally hide a wrong large GM address/stride.
+    const uint16_t special[]={0,0x8000,0x7f80,0xff80,0x7fc1,0x7f81,1,0x3f80};
+    if(i<8)return special[i];
+    uint32_t x=i*2654435761u;x^=x>>16;x*=2246822519u;x^=x>>13;
+    return static_cast<uint16_t>(x);
+}
 int main(){
     unsigned cases=0;
     for(uint64_t channels:{1,7,15,16,17,127,128,129,512,768,1024,4096})
-    for(uint32_t taps:{3u,9u,27u,63u})for(uint32_t tile:{16u,128u,512u,880u})
+    for(uint32_t taps:{3u,9u,27u,63u})for(uint32_t tile:{16u,128u,512u,592u,880u,1200u})
     for(uint32_t blocks:{1u,3u,20u,24u})for(uint32_t subs:{1u,2u})for(uint64_t prefix:{0,7,49})for(bool table:{false,true}){
+        // Production only selects complete 27-tap filters; retain other
+        // legal helper cases without pretending an overflowing Gather is valid.
+        if(table && tile*taps>255u*128u)continue;
         std::vector<uint16_t> src(channels*taps),dst(src.size(),0xffff);
-        for(size_t i=0;i<src.size();++i)src[i]=static_cast<uint16_t>(i*40503u+0x8000u);
+        for(size_t i=0;i<src.size();++i)src[i]=bitsAt(static_cast<uint32_t>(i));
         AscendC::blocks=blocks;AscendC::subblocks=subs;
         AscendC::ubCapacity=4*tile*taps*2+tile*4*(table?taps:1);
         AscendC::writes.assign(src.size(),0);AscendC::outputBase=dst.data();
@@ -167,12 +189,31 @@ int main(){
             assert(dst[t*channels+c]==src[c*taps+t]);assert(AscendC::writes[t*channels+c]==1);}
         ++cases;
     }
+    // Real reported weight sizes, natural production tiles, and smaller
+    // sweep tiles. Reuse queue slots repeatedly and check all 27M elements.
+    for(uint64_t channels:{512ull*1024,1024ull*1024})for(bool table:{false,true}){
+        constexpr uint32_t taps=27;
+        const uint32_t tile=table?592:880;
+        std::vector<uint16_t> src(channels*taps),dst(src.size(),0xffff);
+        for(size_t i=0;i<src.size();++i)src[i]=bitsAt(static_cast<uint32_t>(i));
+        AscendC::blocks=20;AscendC::subblocks=2;
+        AscendC::ubCapacity=4*tile*taps*2+tile*4*(table?taps:1);
+        AscendC::writes.assign(src.size(),0);AscendC::outputBase=dst.data();
+        AscendC::loads=0;AscendC::readBytes=0;AscendC::bulkOnly=true;
+        for(unsigned worker=0;worker<40;++worker){
+            AscendC::workerId=worker;AscendC::TPipe pipe;FconvWeightGather<uint16_t> op;
+            op.Run(pipe,{src.data(),src.size()},{dst.data(),dst.size()},channels,taps,tile,192,table);}
+        assert(AscendC::loads==(channels+tile-1)/tile && AscendC::readBytes==src.size()*2);
+        for(uint64_t c=0;c<channels;++c)for(unsigned t=0;t<taps;++t){
+            assert(dst[t*channels+c]==src[c*taps+t] && AscendC::writes[t*channels+c]==1);}
+        ++cases;
+    }
     // Exercise the actual BF16/FP16 input packer as well as the unchanged FP32 tests.
     for(uint64_t spatial:{1,15,16,17,128,129,3468,13068,65544})
     for(uint32_t tile:{16u,128u,512u,1536u})for(uint32_t workers:{1u,6u,40u}){
         const uint64_t channels=32,total=channels*spatial;
         std::vector<uint16_t> src(total),dst(total,0xffff);
-        for(size_t i=0;i<total;++i)src[i]=static_cast<uint16_t>(i*40503u+0x8000u);
+        for(size_t i=0;i<total;++i)src[i]=bitsAt(static_cast<uint32_t>(i));
         AscendC::writes.assign(total,0);AscendC::outputBase=dst.data();AscendC::bulkOnly=false;
         AscendC::blocks=workers;AscendC::subblocks=1;AscendC::ubCapacity=4*16*tile*2;
         for(unsigned w=0;w<workers;++w){AscendC::workerId=w;AscendC::TPipe pipe;FconvInputPack<uint16_t> op;
