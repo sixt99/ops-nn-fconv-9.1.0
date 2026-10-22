@@ -1,7 +1,5 @@
 #pragma once
 
-// Optional CATLASS kernel loaded only when --catlass is requested. Layout
-// permutations execute on the device and are included in the event timing.
 #include <dlfcn.h>
 #include <algorithm>
 #include <cmath>
@@ -9,12 +7,67 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <stdexcept>
 #include <numeric>
 #include <functional>
 #include <vector>
 #include "aclnnop/aclnn_permute.h"
+#include <acl/acl.h>
+#include <cstring>
+#include <limits>
 
+struct ConvolutionCheck {
+    int64_t matches = 0, mismatches = 0;
+    double mismatchPercent = 0, maxAbsError = 0, l2Error = 0;
+};
+
+inline float ReadConvolutionElement(const void* data, size_t index, aclDataType dtype)
+{
+    if (dtype == ACL_FLOAT) return static_cast<const float*>(data)[index];
+    const uint16_t bits = static_cast<const uint16_t*>(data)[index];
+    if (dtype == ACL_FLOAT16) return aclFloat16ToFloat(bits);
+    const uint32_t full = static_cast<uint32_t>(bits) << 16;
+    float value;
+    std::memcpy(&value, &full, sizeof(value));
+    return value;
+}
+
+inline ConvolutionCheck CompareConvolution(const void* actual, const void* native, size_t size, aclDataType dtype)
+{
+    const float atol = dtype == ACL_FLOAT ? 1e-3f : (dtype == ACL_FLOAT16 ? 5e-2f : 2e-1f);
+    const float rtol = dtype == ACL_FLOAT ? 1e-3f : (dtype == ACL_FLOAT16 ? 2e-2f : 5e-2f);
+    ConvolutionCheck result;
+    double squaredErrorSum = 0;
+    for (size_t i = 0; i < size; ++i) {
+        const float a = ReadConvolutionElement(actual, i, dtype);
+        const float b = ReadConvolutionElement(native, i, dtype);
+        const double error = std::isfinite(a) && std::isfinite(b)
+            ? std::fabs(static_cast<double>(a) - static_cast<double>(b))
+            : std::numeric_limits<double>::infinity();
+        if (error > result.maxAbsError) result.maxAbsError = error;
+        squaredErrorSum += error * error;
+        if (!std::isfinite(a) || !std::isfinite(b) || std::fabs(a - b) > atol + rtol * std::fabs(b)) {
+            ++result.mismatches;
+        } else {
+            ++result.matches;
+        }
+    }
+    result.mismatchPercent = size ? 100.0 * result.mismatches / size : 0;
+    result.l2Error = std::sqrt(squaredErrorSum);
+    return result;
+}
+
+inline void PrintConvolutionCheck(const ConvolutionCheck& result, const char* label)
+{
+    std::cout << label << ' ' << (result.mismatches == 0 ? "PASSED" : "FAILED")
+              << " (" << result.mismatches << " mismatches (" << result.mismatchPercent << "%), "
+              << result.matches << " matches, max abs error=" << result.maxAbsError
+              << ", L2 error=" << result.l2Error << ")" << std::endl;
+}
+
+// Optional CATLASS kernel loaded only when --catlass is requested. Layout
+// permutations execute on the device and are included in the event timing.
 namespace FconvCatlass {
 inline void Check(int status, const char* operation)
 {
@@ -50,28 +103,26 @@ struct Permutation {
     const Tensor& input;
     const Tensor& output;
     aclIntArray* order = nullptr;
+    aclOpExecutor* executor = nullptr;
+    uint64_t size = 0;
+    std::unique_ptr<Buffer> workspace;
     Permutation(const Tensor& in, const Tensor& out, const std::vector<int64_t>& dims) : input(in), output(out)
     {
         order = aclCreateIntArray(dims.data(), dims.size());
         if (!order) throw std::runtime_error("CATLASS permutation creation failed");
     }
+    void Prepare()
+    {
+        Check(aclnnPermuteGetWorkspaceSize(input.data, order, output.data, &size, &executor), "CATLASS permutation prepare");
+        workspace = std::make_unique<Buffer>(size);
+    }
+    void Run(aclrtStream stream)
+    {
+        Check(aclnnPermute(workspace->data, size, executor, stream), "CATLASS permutation");
+    }
     ~Permutation() { if (order) aclDestroyIntArray(order); }
     Permutation(const Permutation&) = delete;
     Permutation& operator=(const Permutation&) = delete;
-};
-
-struct PermutationCall {
-    aclrtStream stream;
-    aclOpExecutor* executor = nullptr;
-    uint64_t size = 0;
-    std::unique_ptr<Buffer> workspace;
-    PermutationCall(const Permutation& op, aclrtStream stream_) : stream(stream_)
-    {
-        Check(aclnnPermuteGetWorkspaceSize(op.input.data, op.order, op.output.data, &size, &executor), "CATLASS permutation prepare");
-        workspace = std::make_unique<Buffer>(size);
-    }
-    ~PermutationCall() { aclrtSynchronizeStream(stream); }
-    void Run(aclrtStream stream) { Check(aclnnPermute(workspace->data, size, executor, stream), "CATLASS permutation"); }
 };
 
 struct Event {
@@ -96,21 +147,25 @@ inline size_t Elements(const std::vector<int64_t>& shape)
     return std::accumulate(shape.begin(), shape.end(), size_t{1}, std::multiplies<size_t>());
 }
 
-inline void Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>& w,
+inline bool Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>& w,
                       const std::vector<int64_t>& y, void* input, void* weight,
-                      aclDataType dtype, bool hasBias, aclrtStream stream,
+                      const void* nativeReference, aclDataType dtype, bool hasBias, aclrtStream stream,
                       double workTflops, float fconvMs)
 {
     if (dtype == ACL_FLOAT) {
         std::cout << "CATLASS FP32 is not available.\n";
-        return;
+        return true;
+    }
+    if (!hasBias) {
+        std::cout << "CATLASS skipped: convolution without bias is not supported.\n";
+        return true;
     }
     for (const auto* shape : {&x, &w, &y}) {
         if (shape->size() != 5) throw std::runtime_error("CATLASS requires five dimensions");
         for (int64_t dimension : *shape) {
             if (dimension <= 0 || dimension > 65535) {
                 std::cout << "CATLASS skipped: dimensions must be in [1, 65535].\n";
-                return;
+                return true;
             }
         }
     }
@@ -118,7 +173,7 @@ inline void Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>&
     // silently pad and change the workload for unaligned pointwise cases.
     if (x[1] % 16 || w[0] % 16) {
         std::cout << "CATLASS skipped: Cin and Cout must be multiples of 16.\n";
-        return;
+        return true;
     }
     const int64_t expectedD = x[2] - w[2] + 1;
     if (x[1] != w[1] || y != std::vector<int64_t>{x[0], w[0], expectedD, x[3] - w[3] + 1, x[4] - w[4] + 1}) {
@@ -129,12 +184,21 @@ inline void Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>&
     const int64_t l1Bytes = w[3] * w[4] * 512 + hi * x[4] * 32 + 64;
     if (l1Bytes >= 524288) {
         std::cout << "CATLASS skipped: fixed tiling exceeds the documented L1 capacity.\n";
-        return;
+        return true;
     }
     Library library;
     using Launch = int (*)(const int64_t*, const int64_t*, void*, void*, void*, void*, int, aclrtStream);
-    auto launch = reinterpret_cast<Launch>(dlsym(library.handle, "FconvCatlassLaunch"));
-    if (!launch) throw std::runtime_error("CATLASS plugin is missing FconvCatlassLaunch");
+    auto launch = reinterpret_cast<Launch>(dlsym(library.handle, "FconvCatlassLaunchV2"));
+    using Describe = int (*)(const int64_t*, const int64_t*, uint32_t*);
+    auto describe = reinterpret_cast<Describe>(dlsym(library.handle, "FconvCatlassGetLaunchInfoV2"));
+    if (!launch || !describe) throw std::runtime_error("CATLASS plugin is outdated; rebuild build/catlass (V2 symbols missing)");
+    uint32_t info[4]{};
+    Check(describe(x.data(), w.data(), info), "CATLASS launch configuration");
+    if (!info[0] || info[1] != info[0] || !info[2] || info[3] != std::min(info[1], info[2])) {
+        throw std::runtime_error("Invalid CATLASS core configuration");
+    }
+    std::cout << "CATLASS cores: available=" << info[0] << ", launched=" << info[1]
+              << ", tasks=" << info[2] << ", cores_with_tasks=" << info[3] << std::endl;
 
     const int64_t ci1 = x[1] / 16, co1 = w[0] / 16;
     Buffer packedInput(Elements(x) * 2), packedWeight(Elements(w) * 2);
@@ -162,17 +226,25 @@ inline void Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>&
     Permutation packInput(inputView, inputPacked, {0, 3, 1, 4, 5, 2});
     Permutation packWeight(weightView, weightPacked, {4, 2, 5, 6, 0, 1, 3});
     Permutation unpackOutput(outputPacked, outputView, {0, 2, 5, 1, 3, 4});
-    Event start, stop;
+    Event start, inputStop, weightStop, kernelStop, stop;
     float elapsed = 0;
     try {
         for (int iteration = 0; iteration < 3; ++iteration) {
-            PermutationCall a(packInput, stream), b(packWeight, stream), c(unpackOutput, stream);
+            // 0xffff is NaN in both FP16 and BF16: missing writes must fail
+            // correctness instead of accidentally reusing warm-up output.
+            Check(aclrtMemset(packedOutput.data, Elements(y) * 2, 0xff, Elements(y) * 2), "CATLASS output sentinel");
+            packInput.Prepare();
+            packWeight.Prepare();
+            unpackOutput.Prepare();
             if (iteration == 2) Check(aclrtRecordEvent(start.data, stream), "CATLASS start event");
-            a.Run(stream);
-            b.Run(stream);
+            packInput.Run(stream);
+            if (iteration == 2) Check(aclrtRecordEvent(inputStop.data, stream), "CATLASS input-pack event");
+            packWeight.Run(stream);
+            if (iteration == 2) Check(aclrtRecordEvent(weightStop.data, stream), "CATLASS weight-pack event");
             Check(launch(x.data(), w.data(), packedInput.data, packedWeight.data,
                          packedOutput.data, bias ? bias->data : nullptr, static_cast<int>(dtype), stream), "CATLASS launch");
-            c.Run(stream);
+            if (iteration == 2) Check(aclrtRecordEvent(kernelStop.data, stream), "CATLASS kernel event");
+            unpackOutput.Run(stream);
             if (iteration == 2) Check(aclrtRecordEvent(stop.data, stream), "CATLASS stop event");
             Check(aclrtSynchronizeStream(stream), "CATLASS synchronize");
         }
@@ -183,9 +255,24 @@ inline void Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>&
         throw;
     }
     if (!(elapsed > 0) || !std::isfinite(elapsed)) throw std::runtime_error("Invalid CATLASS event timing");
+    const aclrtEvent boundaries[] = {start.data, inputStop.data, weightStop.data, kernelStop.data, stop.data};
+    const char* labels[] = {"input packing", "weight packing", "kernel", "output unpacking"};
+    for (int stage = 0; stage < 4; ++stage) {
+        float stageMs = 0;
+        Check(aclrtEventElapsedTime(&stageMs, boundaries[stage], boundaries[stage + 1]), "CATLASS stage timing");
+        if (stageMs < 0 || !std::isfinite(stageMs)) throw std::runtime_error("Invalid CATLASS stage timing");
+        std::cout << "CATLASS " << labels[stage] << " time: " << stageMs << " ms\n";
+        if (stage == 2 && stageMs > 0) std::cout << "CATLASS kernel TFLOP/s: " << workTflops / stageMs * 1e3 << " TFLOP/s\n";
+    }
     std::cout << "CATLASS timing includes input/weight packing and output unpacking; fixed default tiling.\n"
               << "CATLASS time: " << elapsed << " ms\n"
               << "CATLASS TFLOP/s: " << workTflops / elapsed * 1e3 << " TFLOP/s\n"
               << "CATLASS / Fconv time ratio: " << elapsed / fconvMs << "x\n";
+    const size_t count = Elements(y), bytes = count * sizeof(uint16_t);
+    std::vector<uint16_t> actual(count);
+    Check(aclrtMemcpy(actual.data(), bytes, output.data, bytes, ACL_MEMCPY_DEVICE_TO_HOST), "CATLASS result download");
+    const auto correctness = CompareConvolution(actual.data(), nativeReference, count, dtype);
+    PrintConvolutionCheck(correctness, "CATLASS correctness check");
+    return correctness.mismatches == 0;
 }
 } // namespace FconvCatlass

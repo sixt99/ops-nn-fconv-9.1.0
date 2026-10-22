@@ -28,7 +28,7 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
-#include "catlass_benchmark.hpp"
+#include "catlass/convolution_benchmark.hpp"
 #include "mstx/ms_tools_ext.h"
 
 #define CHECK_RET(cond, return_expr) \
@@ -433,18 +433,6 @@ int aclnnFconvTest(
                       << std::endl;
             std::cout << "Fconv speedup over native: " << (baselineElapsedMs / elapsedMs) << "x" << std::endl;
 
-            if (runCatlass) {
-                try {
-                    FconvCatlass::Benchmark(shapeInput, shapeWeight, shapeResult, deviceDataA, deviceDataB,
-                                           dataType, useBias, stream, tflops, elapsedMs);
-                } catch (const std::exception& error) {
-                    // Keep Native/Fconv results and their correctness status even
-                    // when the optional backend is unavailable or fails.
-                    catlassFailed = true;
-                    std::cout << "CATLASS failed: " << error.what() << std::endl;
-                }
-            }
-
             // Compare result vs golden on host
             std::vector<T> goldenHost(size, EncodeValue<T>(0.0f, dataType));
             ret = aclrtMemcpy(
@@ -453,35 +441,23 @@ int aclnnFconvTest(
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("copy golden from device to host failed. ERROR: %d\n", ret);
                            return ret);
 
-            const float atol = dataType == ACL_FLOAT ? 1e-3f : (dataType == ACL_FLOAT16 ? 5e-2f : 2e-1f);
-            const float rtol = dataType == ACL_FLOAT ? 1e-3f : (dataType == ACL_FLOAT16 ? 2e-2f : 5e-2f);
-            int64_t match = 0;
-            int64_t mismatch = 0;
-            double maxAbsError = 0.0;
-            double squaredErrorSum = 0.0;
-            for (int64_t i = 0; i < size; ++i) {
-                float a = DecodeValue(resultData[i], dataType);
-                float b = DecodeValue(goldenHost[i], dataType);
-                float diff = std::fabs(a - b);
-                // Measure every output entry, including entries within tolerance.
-                const double absError = std::isfinite(a) && std::isfinite(b)
-                    ? std::fabs(static_cast<double>(a) - static_cast<double>(b))
-                    : std::numeric_limits<double>::infinity();
-                if (absError > maxAbsError) maxAbsError = absError;
-                squaredErrorSum += absError * absError;
-                if (!std::isfinite(a) || !std::isfinite(b) || diff > atol + rtol * std::fabs(b)) {
-                    ++mismatch;
-                } else {
-                    ++match;
+            if (runCatlass) {
+                try {
+                    if (!FconvCatlass::Benchmark(shapeInput, shapeWeight, shapeResult, deviceDataA, deviceDataB,
+                                           goldenHost.data(), dataType, useBias, stream, tflops, elapsedMs)) {
+                        catlassFailed = true;
+                    }
+                } catch (const std::exception& error) {
+                    // Keep Native/Fconv results and their correctness status even
+                    // when the optional backend is unavailable or fails.
+                    catlassFailed = true;
+                    std::cout << "CATLASS failed: " << error.what() << std::endl;
                 }
             }
-            const double mismatchPercent = size == 0 ? 0.0 : 100.0 * static_cast<double>(mismatch) / size;
-            const double l2Error = std::sqrt(squaredErrorSum);
-            if (mismatch != 0) passed = false;
-            std::cout << "Correctness check " << (mismatch == 0 ? "PASSED" : "FAILED")
-                      << " (" << mismatch << " mismatches (" << mismatchPercent << "%), " << match
-                      << " matches, max abs error=" << maxAbsError << ", L2 error=" << l2Error << ")"
-                      << std::endl;
+
+            const auto correctness = CompareConvolution(resultData.data(), goldenHost.data(), size, dataType);
+            if (correctness.mismatches != 0) passed = false;
+            PrintConvolutionCheck(correctness, "Correctness check");
             ret = aclrtSynchronizeStream(stream);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
         }
@@ -523,10 +499,11 @@ int main(int argc, char** argv)
     std::string dtypeName = "fp32";
 
     bool runCatlass = false;
-    bool useBias = false;
+    bool useBias = true;
     bool matchingBias = true;
     bool zeroInput = false;
     bool explicitNoBias = false;
+    bool explicitBias = false;
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
@@ -534,6 +511,7 @@ int main(int argc, char** argv)
             runCatlass = true;
         } else if (argument == "--bias") {
             useBias = true;
+            explicitBias = true;
         } else if (argument == "--bias-dtype=matching") {
             matchingBias = true;
         } else if (argument == "--bias-dtype=fp32") {
@@ -549,11 +527,12 @@ int main(int argc, char** argv)
             zeroInput = true;
         } else if (argument == "--no-bias") {
             explicitNoBias = true;
+            useBias = false;
         } else if (argument == "--help" || argument == "-h") {
             std::cout << "Usage: " << argv[0]
                       << " [<N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout>]"
                       << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching] [--zero-input] [--catlass] [--preprocess-only=input|weights|both]\n"
-                      << "Bias is disabled by default; --bias uses input-dtype [Cout] bias unless --bias-dtype=fp32 is supplied.\n";
+                      << "Bias is enabled by default; --no-bias disables it. --bias uses input-dtype [Cout] bias unless --bias-dtype=fp32 is supplied.\n";
             return 0;
         } else if (argument.rfind("--", 0) == 0) {
             std::cerr << "Unknown option: " << argument << "\n";
@@ -567,7 +546,7 @@ int main(int argc, char** argv)
         std::cerr << "--catlass cannot be combined with preprocessing-only mode.\n";
         return 1;
     }
-    if (useBias && explicitNoBias) {
+    if (explicitBias && explicitNoBias) {
         std::cerr << "Choose either --bias or --no-bias.\n";
         return 1;
     }
