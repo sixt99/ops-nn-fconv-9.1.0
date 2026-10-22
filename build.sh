@@ -1353,6 +1353,10 @@ build_single_example() {
     export LD_LIBRARY_PATH=${BUILD_PATH}/simulator:${SIMULATOR_PATH}:${LD_LIBRARY_PATH}
   fi
 
+  local example_dynamic_flags=()
+  if [[ "${OP_NAME}" == "fconv" ]]; then
+    example_dynamic_flags=(-ldl)
+  fi
   if [[ "${EXAMPLE_MODE}" == "eager" ]]; then
     if [[ "${PKG_MODE}" == "cust" ]]; then
       if [[ "${VENDOR_NAME}" == "" ]]; then
@@ -1373,15 +1377,15 @@ build_single_example() {
       fi
       export LD_LIBRARY_PATH=${cust_rpath_flags}:${LD_LIBRARY_PATH}
       if [ -f ${EAGER_LIBRARY_PATH}/libascendcl.so ]; then
-        g++ ${file} ${cust_include_flags} -I ${INCLUDE_PATH} -I ${INCLUDE_PATH}/aclnnop ${cust_library_flags} -L ${EAGER_LIBRARY_OPP_PATH} -L ${EAGER_LIBRARY_PATH} -lcust_opapi -lopapi_nn -lopapi_math -lascendcl -lnnopbase -o test_aclnn_${example} -Wl,-rpath=${cust_rpath_flags} || return $?
+        g++ ${file} ${cust_include_flags} -I ${INCLUDE_PATH} -I ${INCLUDE_PATH}/aclnnop ${cust_library_flags} -L ${EAGER_LIBRARY_OPP_PATH} -L ${EAGER_LIBRARY_PATH} -lcust_opapi -lopapi_nn -lopapi_math -lascendcl -lnnopbase "${example_dynamic_flags[@]}" -o test_aclnn_${example} -Wl,-rpath=${cust_rpath_flags} || return $?
       else
-        g++ ${file} ${cust_include_flags} -I ${INCLUDE_PATH} -I ${INCLUDE_PATH}/aclnnop ${cust_library_flags} -L ${EAGER_LIBRARY_OPP_PATH} -L ${EAGER_LIBRARY_PATH} -lcust_opapi -lopapi_nn -lopapi_math -lacl_rt -lnnopbase -o test_aclnn_${example} -Wl,-rpath=${cust_rpath_flags} || return $?
+        g++ ${file} ${cust_include_flags} -I ${INCLUDE_PATH} -I ${INCLUDE_PATH}/aclnnop ${cust_library_flags} -L ${EAGER_LIBRARY_OPP_PATH} -L ${EAGER_LIBRARY_PATH} -lcust_opapi -lopapi_nn -lopapi_math -lacl_rt -lnnopbase "${example_dynamic_flags[@]}" -o test_aclnn_${example} -Wl,-rpath=${cust_rpath_flags} || return $?
       fi
     elif [[ "${PKG_MODE}" == "" ]]; then
       if [ -f ${EAGER_LIBRARY_PATH}/libascendcl.so ] || [ -f ${EAGER_LIBRARY_OPP_PATH}/libascendcl.so]; then
-        g++ ${file} -I ${INCLUDE_PATH} -I ${INCLUDE_PATH}/aclnnop -I ${ACLNN_INCLUDE_PATH} -L ${EAGER_LIBRARY_OPP_PATH} -L ${EAGER_LIBRARY_PATH} -lopapi_nn -lopapi_math -lascendcl -lnnopbase -o test_aclnn_${example} || return $?
+        g++ ${file} -I ${INCLUDE_PATH} -I ${INCLUDE_PATH}/aclnnop -I ${ACLNN_INCLUDE_PATH} -L ${EAGER_LIBRARY_OPP_PATH} -L ${EAGER_LIBRARY_PATH} -lopapi_nn -lopapi_math -lascendcl -lnnopbase "${example_dynamic_flags[@]}" -o test_aclnn_${example} || return $?
       else
-        g++ ${file} -I ${INCLUDE_PATH} -I ${INCLUDE_PATH}/aclnnop -I ${ACLNN_INCLUDE_PATH} -L ${EAGER_LIBRARY_OPP_PATH} -L ${EAGER_LIBRARY_PATH} -lopapi_nn -lopapi_math -lacl_rt -lnnopbase -o test_aclnn_${example} || return $?
+        g++ ${file} -I ${INCLUDE_PATH} -I ${INCLUDE_PATH}/aclnnop -I ${ACLNN_INCLUDE_PATH} -L ${EAGER_LIBRARY_OPP_PATH} -L ${EAGER_LIBRARY_PATH} -lopapi_nn -lopapi_math -lacl_rt -lnnopbase "${example_dynamic_flags[@]}" -o test_aclnn_${example} || return $?
       fi
     else
       usage "run_example"

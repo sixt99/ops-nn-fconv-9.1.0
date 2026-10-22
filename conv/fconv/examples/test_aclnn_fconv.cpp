@@ -28,6 +28,7 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
+#include "catlass_benchmark.hpp"
 #include "mstx/ms_tools_ext.h"
 
 #define CHECK_RET(cond, return_expr) \
@@ -206,7 +207,7 @@ int executeBaselineConvolution(
 template <typename T>
 int aclnnFconvTest(
     std::vector<int64_t> shapeInput, std::vector<int64_t> shapeWeight, std::vector<int64_t> shapeResult,
-    aclrtStream& stream, aclDataType dataType, bool useBias, bool matchingBias, bool zeroInput)
+    aclrtStream& stream, aclDataType dataType, bool useBias, bool matchingBias, bool zeroInput, bool runCatlass)
 {
     aclError ret = ACL_SUCCESS;
     // [SIXTE]
@@ -351,6 +352,7 @@ int aclnnFconvTest(
     printf("m, n, k: %ld, %ld, %ld\n", gemmM, gemmN, gemmK);
 
     bool passed = true;
+    bool catlassFailed = false;
     constexpr int kNumIters = 3;
     for (int iter = 0; iter < kNumIters; iter++) {
         uint64_t workspaceSize = 0;
@@ -431,6 +433,18 @@ int aclnnFconvTest(
                       << std::endl;
             std::cout << "Fconv speedup over native: " << (baselineElapsedMs / elapsedMs) << "x" << std::endl;
 
+            if (runCatlass) {
+                try {
+                    FconvCatlass::Benchmark(shapeInput, shapeWeight, shapeResult, deviceDataA, deviceDataB,
+                                           dataType, useBias, stream, tflops, elapsedMs);
+                } catch (const std::exception& error) {
+                    // Keep Native/Fconv results and their correctness status even
+                    // when the optional backend is unavailable or fails.
+                    catlassFailed = true;
+                    std::cout << "CATLASS failed: " << error.what() << std::endl;
+                }
+            }
+
             // Compare result vs golden on host
             std::vector<T> goldenHost(size, EncodeValue<T>(0.0f, dataType));
             ret = aclrtMemcpy(
@@ -474,7 +488,8 @@ int aclnnFconvTest(
     }
     ACL_CHECK(aclrtDestroyEvent(startEvent));
     ACL_CHECK(aclrtDestroyEvent(stopEvent));
-    return passed ? ACL_SUCCESS : ACL_ERROR_INTERNAL_ERROR;
+    if (!passed) return ACL_ERROR_INTERNAL_ERROR;
+    return catlassFailed ? 500001 : ACL_SUCCESS;
 }
 
 // Parses a comma-separated string like "1,128,258,258" into a vector<int64_t>
@@ -507,6 +522,7 @@ int main(int argc, char** argv)
 
     std::string dtypeName = "fp32";
 
+    bool runCatlass = false;
     bool useBias = false;
     bool matchingBias = true;
     bool zeroInput = false;
@@ -514,7 +530,9 @@ int main(int argc, char** argv)
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
-        if (argument == "--bias") {
+        if (argument == "--catlass") {
+            runCatlass = true;
+        } else if (argument == "--bias") {
             useBias = true;
         } else if (argument == "--bias-dtype=matching") {
             matchingBias = true;
@@ -534,7 +552,7 @@ int main(int argc, char** argv)
         } else if (argument == "--help" || argument == "-h") {
             std::cout << "Usage: " << argv[0]
                       << " [<N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout>]"
-                      << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching] [--zero-input] [--preprocess-only=input|weights|both]\n"
+                      << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching] [--zero-input] [--catlass] [--preprocess-only=input|weights|both]\n"
                       << "Bias is disabled by default; --bias uses input-dtype [Cout] bias unless --bias-dtype=fp32 is supplied.\n";
             return 0;
         } else if (argument.rfind("--", 0) == 0) {
@@ -543,6 +561,11 @@ int main(int argc, char** argv)
         } else {
             positional.push_back(argument);
         }
+    }
+    const char* preprocessing = std::getenv("FCONV_BENCH_PREPROCESS");
+    if (runCatlass && preprocessing && *preprocessing) {
+        std::cerr << "--catlass cannot be combined with preprocessing-only mode.\n";
+        return 1;
     }
     if (useBias && explicitNoBias) {
         std::cerr << "Choose either --bias or --no-bias.\n";
@@ -599,9 +622,9 @@ int main(int argc, char** argv)
     CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("Init acl failed. ERROR: %d\n", ret); return ret);
 
     if (dataType == ACL_FLOAT) {
-        ret = aclnnFconvTest<float>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias, zeroInput);
+        ret = aclnnFconvTest<float>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias, zeroInput, runCatlass);
     } else {
-        ret = aclnnFconvTest<uint16_t>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias, zeroInput);
+        ret = aclnnFconvTest<uint16_t>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias, zeroInput, runCatlass);
     }
     // The test's local smart pointers must free device resources before reset.
     Finalize(deviceId, stream);
