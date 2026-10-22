@@ -40,3 +40,11 @@ python3 -m pip install --force-reinstall --no-deps "$SCRIPT_DIR"/dist/fconv_npu-
 # Build and run the standalone comparison against the newly installed operator.
 cd "$REPO_ROOT"
 bash build.sh --run_example fconv eager cust --vendor_name=custom
+
+# Optional comparison plugin: failure must not undo a successful Fconv setup.
+if bash "$REPO_ROOT/conv/fconv/examples/conv3d_catlass/build.sh"; then
+    echo "conv3d_catlass plugin built successfully."
+else
+    echo "conv3d_catlass plugin could not be built; Fconv setup completed successfully." >&2
+    echo "Check CATLASS_ROOT and the CANN ASC compiler, then rerun conv/fconv/examples/conv3d_catlass/build.sh." >&2
+fi

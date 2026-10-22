@@ -24,3 +24,7 @@ conv3d_catlass uses fixed internal tiles and distributes work across Cube cores.
 Its reported time includes input/weight packing, convolution, and output
 unpacking, with two warm-ups before one timed call. Correctness is checked
 against conv3d_ops_nn using the same checks as Fconv.
+
+`bash conv/fconv/pytorch/setup.sh` also attempts this build at the end.
+If the plugin cannot be built, it prints a message and leaves Fconv setup successful.
+Set `CATLASS_ROOT` first if the checkout is not at `../catlass`.
