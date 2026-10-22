@@ -4,7 +4,7 @@ After [installation](../pytorch/README.md), run from the repository root:
 
 ```bash
 source conv/fconv/pytorch/setup.sh
-./build/test_aclnn_fconv 1,32,3,3,18 16,32,3,3,3 1,16,1,1,16 bf16
+./build/test_aclnn_fconv 1,1024,20,42,130 2048,1024,3,3,3 1,2048,18,40,128 bf16
 ```
 
 Compares Fconv against your installed ops-nn `aclnnConvolution`. Reports time,
