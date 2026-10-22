@@ -1392,8 +1392,17 @@ build_single_example() {
                 -L ${GRAPH_LIBRARY_STUB_PATH} -L ${GRAPH_LIBRARY_PATH} \
                 -lgraph -lge_runner -lgraph_base -lge_compiler -o test_geir_${example} || return $?
   fi
-  ${BUILD_PATH}/"${pattern}${example}" | tail -n 10
-  status=${PIPESTATUS[0]}
+  if [[ "${OP_NAME}" == "fconv" ]]; then
+    # Keep shapes, dtype and bias visible alongside the comparison results.
+    if "${BUILD_PATH}/${pattern}${example}"; then
+      status=0
+    else
+      status=$?
+    fi
+  else
+    ${BUILD_PATH}/"${pattern}${example}" | tail -n 10
+    status=${PIPESTATUS[0]}
+  fi
   if [[ $status -eq 0 ]]; then
     success_example+=(${example}) && echo -e "\n$dotted_line\nRun ${pattern}${example} success.\n$dotted_line\n"
   else

@@ -55,4 +55,21 @@ if build_single_example; then exit 99; else exit "$?"; fi
             result = subprocess.run(['bash','-c',script,'test',str(root),mode,package],capture_output=True,text=True)
             assert result.returncode==42, result.stdout+result.stderr
             assert not marker.exists(), 'Compilation failed but a stale example ran'
+    # A successful compile must retain early configuration lines and preserve
+    # the actual test exit code when displaying the complete Fconv output.
+    executable=root/'test_aclnn_fconv'
+    for code in (0,7):
+        executable.write_text('#!/bin/bash\n'
+                              'echo "shapeInput = large shape"\n'
+                              'echo "dtype = bf16; bias = yes"\n'
+                              'for n in {1..20}; do echo "metric $n"; done\n'
+                              f'exit {code}\n')
+        executable.chmod(0o755)
+        successful_compile=script.replace('  return 42\n}', '  return 0\n}')
+        result=subprocess.run(['bash','-c',successful_compile,'test',str(root),'eager','cust'],
+                              text=True,capture_output=True)
+        assert result.returncode==(99 if code==0 else code),result.stdout+result.stderr
+        assert 'shapeInput = large shape' in result.stdout,result.stdout
+        assert 'dtype = bf16; bias = yes' in result.stdout,result.stdout
 print('PASS: all 6 example build paths return compiler failure without running a stale binary')
+print('PASS: Fconv build output retains configuration and the test exit code')

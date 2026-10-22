@@ -28,7 +28,8 @@ struct aclTensor {std::vector<int64_t> shape; aclDataType dtype; aclFormat forma
 struct aclIntArray {std::vector<int64_t> values;};
 struct aclOpExecutor {aclTensor* output; aclTensor* bias; aclTensor* input=nullptr; std::vector<int64_t> permutation;};
 inline aclTensor* lastFconvBias=nullptr;
-inline int aclInit(void*) {return 0;} inline int aclFinalize() {setenv("FCONV_TEST_ACL_FINALIZED","1",1);return 0;}
+inline int aclInit(void*) {return std::getenv("FCONV_TEST_STOP_BEFORE_ALLOCATION")?1:0;}
+inline int aclFinalize() {setenv("FCONV_TEST_ACL_FINALIZED","1",1);return 0;}
 inline int aclrtSetDevice(int) {return 0;} inline int aclrtResetDevice(int) {return 0;}
 inline int aclrtCreateStream(aclrtStream* s) {*s=nullptr;return 0;}
 inline int aclrtDestroyStream(aclrtStream) {return 0;}
@@ -113,6 +114,15 @@ with tempfile.TemporaryDirectory(prefix='fconv_example_bias_') as tmp:
     subprocess.run(['g++','-std=c++17','-O1','-fsanitize=address,undefined','-fno-omit-frame-pointer',
                     '-I',str(folder),str(root/'examples/test_aclnn_fconv.cpp'),'-o',str(executable)],check=True)
     env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'}
+    # Inspect defaults before allocating the multi-gigabyte large case.
+    result=subprocess.run([str(executable)],
+                          env={**env,'FCONV_TEST_STOP_BEFORE_ALLOCATION':'1'},text=True,capture_output=True)
+    assert result.returncode!=0
+    for line in ('shapeInput  = {1, 1024, 20, 42, 130}',
+                 'shapeWeight = {2048, 1024, 3, 3, 3}',
+                 'shapeResult = {1, 2048, 18, 40, 128}',
+                 'dtype = fp32', 'bias = yes', 'bias dtype = fp32'):
+        assert line in result.stdout,result.stdout+result.stderr
     count=0
     for shapes in [('1,32,1,1,16','16,32,1,1,1','1,16,1,1,16'),
                    ('1,32,3,3,18','16,32,3,3,3','1,16,1,1,16')]:

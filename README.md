@@ -11,6 +11,6 @@ source conv/fconv/pytorch/setup.sh
 Requirements and installation: [Python setup](conv/fconv/pytorch/README.md).
 
 - [Fconv correctness test](conv/fconv/examples/README.md)
-- [Multi-backend benchmarks](../multimodal-profiling/benchmark/convolution/README.md)
+- [Multi-backend benchmarks](../multimodal-profiling/README.md#convolution-benchmarks)
 - [Upstream ops-nn documentation](docs/README.md)
 - [License](LICENSE)

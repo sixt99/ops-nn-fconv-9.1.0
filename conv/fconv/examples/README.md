@@ -11,6 +11,7 @@ Compares Fconv against your installed ops-nn `aclnnConvolution`. Reports time,
 throughput, and the mean and population variance of absolute errors.
 Arguments: input shape, weight shape, output shape, dtype (`bf16`, `fp16`, `fp32`).
 Bias defaults to enabled; use `--no-bias` or `--bias-dtype=fp32` as needed.
+With no arguments, the test uses this large shape with FP32 inputs and bias enabled.
 
 Full comparisons and sweeps live in
-[multimodal-profiling](../../../../multimodal-profiling/benchmark/convolution/README.md).
+[multimodal-profiling](../../../../multimodal-profiling/README.md#convolution-benchmarks).
