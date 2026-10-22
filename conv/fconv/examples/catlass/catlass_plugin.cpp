@@ -16,16 +16,16 @@ struct Grid {
     uint32_t n, d, c1, hw;
     CATLASS_HOST_DEVICE uint32_t Tasks() const { return n * d * c1 * hw; }
 };
-CATLASS_HOST_DEVICE inline uint32_t Min(uint32_t a, uint32_t b) { return a < b ? a : b; }
-CATLASS_HOST_DEVICE inline uint32_t DivideUp(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
-CATLASS_HOST_DEVICE inline uint32_t Start(uint32_t extent, uint32_t partitions, uint32_t index)
+CATLASS_HOST_DEVICE uint32_t Min(uint32_t a, uint32_t b) { return a < b ? a : b; }
+CATLASS_HOST_DEVICE uint32_t DivideUp(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+CATLASS_HOST_DEVICE uint32_t Start(uint32_t extent, uint32_t partitions, uint32_t index)
 {
     return static_cast<uint32_t>(static_cast<uint64_t>(extent) * index / partitions);
 }
 
 // Prefer spatial partitioning, then channel, depth and batch. Enough logical
 // work yields at least one task per launched Cube core, with bounded rounding.
-CATLASS_HOST_DEVICE inline Grid Choose(uint32_t n, uint32_t d, uint32_t c1, uint32_t hw, uint32_t cores)
+CATLASS_HOST_DEVICE Grid Choose(uint32_t n, uint32_t d, uint32_t c1, uint32_t hw, uint32_t cores)
 {
     if (!n || !d || !c1 || !hw || !cores) return {0, 0, 0, 0};
     Grid grid{1, 1, 1, Min(hw, cores)};
