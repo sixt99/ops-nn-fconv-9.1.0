@@ -98,7 +98,7 @@ inline void PrintConvolutionError(const ConvolutionErrorStats& result, const cha
                                   std::ostream& output = std::cout)
 {
     const auto precision = output.precision();
-    output << std::setprecision(10) << "  " << backend << " error statistics: elements=" << result.elements
+    output << std::setprecision(10) << "  * " << backend << " error statistics: elements=" << result.elements
               << ", nonfinite errors=" << result.nonfiniteErrors
               << ", mean abs error=" << result.meanAbsError
               << ", variance abs error=" << result.varianceAbsError << "\n";
@@ -482,9 +482,9 @@ int aclnnFconvTest(
                 &baselineElapsedMs);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("executeBaselineConvolution failed. ERROR: %d\n", ret);
                            return ret);
-            std::cout << "\nconv3d_ops_nn\n-------------\n";
-            std::cout << "  conv3d_ops_nn time: " << baselineElapsedMs << " ms" << std::endl;
-            std::cout << "  conv3d_ops_nn TFLOP/s: " << (tflops / baselineElapsedMs * 1e3) << " TFLOP/s"
+            std::cout << "conv3d_ops_nn\n";
+            std::cout << "  * conv3d_ops_nn time: " << baselineElapsedMs << " ms" << std::endl;
+            std::cout << "  * conv3d_ops_nn TFLOP/s: " << (tflops / baselineElapsedMs * 1e3) << " TFLOP/s"
                       << std::endl;
 
             // Compare result vs golden on host
@@ -496,10 +496,10 @@ int aclnnFconvTest(
                            return ret);
 
             std::ostream& report = std::cout;
-            report << "\nFconv\n-----\n"
-                      << "  Fconv time: " << elapsedMs << " ms\n"
-                      << "  Fconv TFLOP/s: " << tflops / elapsedMs * 1e3 << " TFLOP/s\n"
-                      << "  Fconv speedup over conv3d_ops_nn: " << baselineElapsedMs / elapsedMs << "x\n";
+            report << "Fconv\n"
+                      << "  * Fconv time: " << elapsedMs << " ms\n"
+                      << "  * Fconv TFLOP/s: " << tflops / elapsedMs * 1e3 << " TFLOP/s\n"
+                      << "  * Fconv speedup over conv3d_ops_nn: " << baselineElapsedMs / elapsedMs << "x\n";
             const auto errors = MeasureConvolutionError(resultData.data(), goldenHost.data(), size, dataType);
             PrintConvolutionError(errors, "Fconv", report);
             ret = aclrtSynchronizeStream(stream);
