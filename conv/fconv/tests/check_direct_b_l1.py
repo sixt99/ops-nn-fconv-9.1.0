@@ -15,7 +15,7 @@ source = (kernel_dir / "fconv.cpp").read_text()
 packer = (kernel_dir / "fconv_input_pack.h").read_text()
 compact = "".join(source.split())
 
-# Keep the model tied to the implementation and to the CATLASS nZ -> nZ path.
+# Keep the model tied to the implementation and to the conv3d_catlass nZ -> nZ path.
 for expression in (
     "constexpruint32_tA1_SLOT_COUNT=3;",
     "constexpruint32_tA1_SLOT_ELEMENTS=128*CIN_TILE_SIZE;",

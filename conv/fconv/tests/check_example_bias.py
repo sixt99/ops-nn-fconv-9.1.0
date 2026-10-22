@@ -1,7 +1,7 @@
 """Compile/run the actual standalone example with host ACL API stubs.
 
 Checks CLI parsing, bias dtype/layout/values, and equivalent bias values sent to
-native and Fconv. Does not validate device convolution arithmetic or timings.
+conv3d_ops_nn and Fconv. Does not validate device convolution arithmetic or timings.
 """
 from pathlib import Path
 import os
@@ -99,7 +99,7 @@ inline int execute(aclOpExecutor* e) {
     int64_t count=e->output->shape[0]*e->output->shape[1]*spatial;
     for(int64_t i=0;i<count;++i) {
         float value=e->bias?readBias(e->bias,i/spatial%e->output->shape[1]):0;
-        if(std::getenv("FCONV_TEST_CATLASS_LAYOUT_VALUES"))value+=float(i%23)/8;
+        if(std::getenv("FCONV_TEST_CONV3D_CATLASS_LAYOUT_VALUES"))value+=float(i%23)/8;
         if(e->output->dtype==ACL_FLOAT)static_cast<float*>(e->output->data)[i]=value;
         else {
             uint16_t bits;
@@ -129,19 +129,19 @@ with tempfile.TemporaryDirectory(prefix='fconv_example_bias_') as tmp:
     subprocess.run(['g++','-std=c++17','-O1','-fsanitize=address,undefined','-fno-omit-frame-pointer',
                     '-I',str(folder),str(root/'examples/test_aclnn_fconv.cpp'),'-o',str(executable)],check=True)
     env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'}
-    plugin=folder/'catlass_stub.cpp'
+    plugin=folder/'conv3d_catlass_stub.cpp'
     plugin.write_text(r'''
 #include "acl/acl.h"
 #include <iostream>
 #include <random>
-extern "C" int FconvCatlassGetLaunchInfoV2(const int64_t*,const int64_t*,uint32_t* info) {
+extern "C" int Conv3dCatlassGetLaunchInfoV2(const int64_t*,const int64_t*,uint32_t* info) {
     info[0]=20;info[1]=20;info[2]=20;info[3]=20;return 0;
 }
-extern "C" int FconvCatlassLaunchV2(const int64_t* x,const int64_t* w,void* input,void* weight,
+extern "C" int Conv3dCatlassLaunchV2(const int64_t* x,const int64_t* w,void* input,void* weight,
                                   void* output,void* bias,int dtype,aclrtStream) {
     assert(dtype==ACL_BF16 || dtype==ACL_FLOAT16);
     assert(input && weight && output);
-    if(std::getenv("FCONV_TEST_CATLASS_FAIL"))return 12345;
+    if(std::getenv("FCONV_TEST_CONV3D_CATLASS_FAIL"))return 12345;
     std::mt19937 gen(42);
     std::uniform_real_distribution<float> dist(-1.f,1.f);
     auto encode=[&](float value) {
@@ -171,66 +171,66 @@ extern "C" int FconvCatlassLaunchV2(const int64_t* x,const int64_t* w,void* inpu
         size_t packed=(((((n*D+d)*(w[0]/16)+c/16)*H+h)*W+v)*16+c%16);
         float value=bias?(dtype==ACL_BF16?static_cast<float*>(bias)[c]:aclFloat16ToFloat(static_cast<uint16_t*>(bias)[c])):0;
         size_t logical=((((n*w[0]+c)*D+d)*H+h)*W+v);
-        const char* bad=std::getenv("FCONV_TEST_CATLASS_BAD_OUTPUT");
+        const char* bad=std::getenv("FCONV_TEST_CONV3D_CATLASS_BAD_OUTPUT");
         if(bad && std::strcmp(bad,"partial")==0 && logical==size_t(x[0]*w[0]*D*H*W-1))continue;
-        if(std::getenv("FCONV_TEST_CATLASS_LAYOUT_VALUES"))value+=float(logical%23)/8;
+        if(std::getenv("FCONV_TEST_CONV3D_CATLASS_LAYOUT_VALUES"))value+=float(logical%23)/8;
         static_cast<uint16_t*>(output)[packed]=encode(value);
     }
-    if(const char* bad=std::getenv("FCONV_TEST_CATLASS_BAD_OUTPUT")) {
+    if(const char* bad=std::getenv("FCONV_TEST_CONV3D_CATLASS_BAD_OUTPUT")) {
         if(std::strcmp(bad,"partial")!=0)
             static_cast<uint16_t*>(output)[0]=std::strcmp(bad,"nan")==0?(dtype==ACL_BF16?0x7fc0:0x7e00):encode(100.f);
     }
-    std::cout << "CATLASS_TEST bias=" << bool(bias) << " dtype=" << dtype << "\n";
+    std::cout << "CONV3D_CATLASS_TEST bias=" << bool(bias) << " dtype=" << dtype << "\n";
     return 0;
 }
 ''')
-    library=folder/'libfconv_catlass.so'
+    library=folder/'libconv3d_catlass.so'
     subprocess.run(['g++','-std=c++17','-shared','-fPIC','-I',str(folder),str(plugin),'-o',str(library)],check=True)
-    catlass_env={**env,'FCONV_CATLASS_LIBRARY':str(library),'FCONV_TEST_CATLASS_LAYOUT_VALUES':'1'}
-    catlass_count=0
+    conv3d_catlass_env={**env,'FCONV_CONV3D_CATLASS_LIBRARY':str(library),'FCONV_TEST_CONV3D_CATLASS_LAYOUT_VALUES':'1'}
+    conv3d_catlass_count=0
     for dtype in ('bf16','fp16','fp32'):
         for flag in ('--bias','--no-bias'):
             result=subprocess.run([str(executable),'1,32,3,3,18','16,32,3,3,3','1,16,1,1,16',
-                                   dtype,flag,'--catlass'],env=catlass_env,text=True,capture_output=True)
+                                   dtype,flag,'--conv3d_catlass'],env=conv3d_catlass_env,text=True,capture_output=True)
             assert result.returncode==0,result.stdout+result.stderr
             if dtype=='fp32':
-                assert 'CATLASS FP32 is not available.' in result.stdout
-                assert 'CATLASS time:' not in result.stdout
+                assert 'conv3d_catlass FP32 is not available.' in result.stdout
+                assert 'conv3d_catlass time:' not in result.stdout
             elif flag=="--no-bias":
-                assert "CATLASS skipped: convolution without bias is not supported." in result.stdout
-                assert "CATLASS time:" not in result.stdout
+                assert "conv3d_catlass skipped: convolution without bias is not supported." in result.stdout
+                assert "conv3d_catlass time:" not in result.stdout
             else:
-                assert result.stdout.count(f'CATLASS_TEST bias={int(flag=="--bias")}')==3,result.stdout
-                assert 'CATLASS time: 1 ms' in result.stdout
-                assert 'CATLASS TFLOP/s:' in result.stdout
-                assert 'CATLASS correctness check PASSED' in result.stdout
-                assert 'CATLASS cores: available=20, launched=20, tasks=20, cores_with_tasks=20' in result.stdout
+                assert result.stdout.count(f'CONV3D_CATLASS_TEST bias={int(flag=="--bias")}')==3,result.stdout
+                assert 'conv3d_catlass time: 1 ms' in result.stdout
+                assert 'conv3d_catlass TFLOP/s:' in result.stdout
+                assert 'conv3d_catlass correctness check PASSED' in result.stdout
+                assert 'conv3d_catlass cores: available=20, launched=20, tasks=20, cores_with_tasks=20' in result.stdout
                 for stage in ('input packing', 'weight packing', 'kernel', 'output unpacking'):
-                    assert f'CATLASS {stage} time:' in result.stdout
-                assert 'includes input/weight packing and output unpacking' in result.stdout
-            catlass_count+=1
+                    assert f'{stage}=' in result.stdout
+                assert 'conv3d_catlass breakdown (ms):' in result.stdout
+            conv3d_catlass_count+=1
     for dtype in ('bf16','fp16'):
         for bad in ('finite','nan','partial'):
             result=subprocess.run([str(executable),'1,32,3,3,18','16,32,3,3,3','1,16,1,1,16',
-                                   dtype,'--bias','--catlass'],
-                                  env={**catlass_env,'FCONV_TEST_CATLASS_BAD_OUTPUT':bad},text=True,capture_output=True)
+                                   dtype,'--bias','--conv3d_catlass'],
+                                  env={**conv3d_catlass_env,'FCONV_TEST_CONV3D_CATLASS_BAD_OUTPUT':bad},text=True,capture_output=True)
             assert result.returncode==500001%256,result.stdout+result.stderr
-            assert 'CATLASS correctness check FAILED (1 mismatches' in result.stdout
-            assert '\nCorrectness check PASSED' in result.stdout
-            assert 'CATLASS time:' in result.stdout
+            assert 'conv3d_catlass correctness check FAILED (1 mismatches' in result.stdout
+            assert '\nFconv correctness check PASSED' in result.stdout
+            assert 'conv3d_catlass time:' in result.stdout
     result=subprocess.run([str(executable),'1,32,1,1,16','16,32,1,1,1','1,16,1,1,16',
-                           'bf16','--bias','--catlass'],env={**env,'FCONV_CATLASS_LIBRARY':str(folder/'missing.so')},
+                           'bf16','--bias','--conv3d_catlass'],env={**env,'FCONV_CONV3D_CATLASS_LIBRARY':str(folder/'missing.so')},
                           text=True,capture_output=True)
-    assert result.returncode==500001%256 and 'CATLASS failed:' in result.stdout,result.stdout+result.stderr
-    assert 'Native convolution time:' in result.stdout and 'Fconv time:' in result.stdout
+    assert result.returncode==500001%256 and 'conv3d_catlass failed:' in result.stdout,result.stdout+result.stderr
+    assert 'conv3d_ops_nn time:' in result.stdout and 'Fconv time:' in result.stdout
     result=subprocess.run([str(executable),'1,32,3,3,18','16,32,3,3,3','1,16,1,1,16',
-                           'bf16','--bias','--catlass'],env={**catlass_env,'FCONV_TEST_CATLASS_FAIL':'1'},
+                           'bf16','--bias','--conv3d_catlass'],env={**conv3d_catlass_env,'FCONV_TEST_CONV3D_CATLASS_FAIL':'1'},
                           text=True,capture_output=True)
-    assert result.returncode==500001%256 and 'CATLASS launch failed: 12345' in result.stdout,result.stdout+result.stderr
-    assert 'CATLASS time:' not in result.stdout
+    assert result.returncode==500001%256 and 'conv3d_catlass launch failed: 12345' in result.stdout,result.stdout+result.stderr
+    assert 'conv3d_catlass time:' not in result.stdout
     result=subprocess.run([str(executable),'1,1,1,1,16','16,1,1,1,1','1,16,1,1,16',
-                           'fp16','--bias','--catlass'],env=catlass_env,text=True,capture_output=True)
-    assert result.returncode==0 and 'CATLASS skipped: Cin and Cout' in result.stdout,result.stdout+result.stderr
+                           'fp16','--bias','--conv3d_catlass'],env=conv3d_catlass_env,text=True,capture_output=True)
+    assert result.returncode==0 and 'conv3d_catlass skipped: Cin and Cout' in result.stdout,result.stdout+result.stderr
     count=0
     for shapes in [('1,32,1,1,16','16,32,1,1,1','1,16,1,1,16'),
                    ('1,32,3,3,18','16,32,3,3,3','1,16,1,1,16')]:
@@ -238,7 +238,7 @@ extern "C" int FconvCatlassLaunchV2(const int64_t* x,const int64_t* w,void* inpu
             for flags in ([],['--no-bias'],['--bias'],['--bias','--bias-dtype=fp32'],['--bias','--bias-dtype=matching'],['--bias','--zero-input']):
                 result=subprocess.run([str(executable),*shapes,dtype,*flags],env=env,text=True,capture_output=True)
                 assert result.returncode==0, result.stdout+result.stderr
-                assert 'Correctness check PASSED' in result.stdout
+                assert 'Fconv correctness check PASSED' in result.stdout
                 assert ('bias = no' if '--no-bias' in flags else 'bias = yes') in result.stdout
                 if '--no-bias' not in flags:
                     expected_dtype='fp32' if '--bias-dtype=fp32' in flags else dtype
@@ -247,7 +247,7 @@ extern "C" int FconvCatlassLaunchV2(const int64_t* x,const int64_t* w,void* inpu
     for bad in ('nan','finite'):
         result=subprocess.run([str(executable),'1,32,1,1,16','16,32,1,1,1','1,16,1,1,16','--bias'],
                               env={**env,'FCONV_TEST_BAD_BASELINE':bad},text=True,capture_output=True)
-        assert result.returncode!=0 and 'Correctness check FAILED' in result.stdout
+        assert result.returncode!=0 and 'Fconv correctness check FAILED' in result.stdout
     for dtype in ('fp32','fp16','bf16'):
         for stage in ('input','weights','both'):
             result=subprocess.run([str(executable),'1,32,3,3,18','16,32,3,3,3','1,16,1,1,16',
@@ -256,21 +256,21 @@ extern "C" int FconvCatlassLaunchV2(const int64_t* x,const int64_t* w,void* inpu
             assert result.returncode==0, result.stdout+result.stderr
             assert f'Fconv preprocessing stage: {stage}' in result.stdout
             assert 'Fconv preprocessing time: 1 ms' in result.stdout
-            assert 'TFLOP/s' not in result.stdout and 'Correctness check' not in result.stdout
-            assert 'Native convolution time' not in result.stdout
+            assert 'TFLOP/s' not in result.stdout and 'Fconv correctness check' not in result.stdout
+            assert 'conv3d_ops_nn time' not in result.stdout
             count+=1
     for flags in (['--bias','--no-bias'],['--unknown'],['1,2','1,2'],['--preprocess-only=unknown'],
-                  ['--catlass','--preprocess-only=both']):
+                  ['--conv3d_catlass','--preprocess-only=both']):
         result=subprocess.run([str(executable),*flags],env=env,capture_output=True)
         assert result.returncode!=0
     result=subprocess.run([str(executable),'--help'],env=env,text=True,capture_output=True)
     assert result.returncode==0 and '--bias|--no-bias' in result.stdout
-print(f'PASS: {count} example runs plus {catlass_count} CATLASS flag/bias/dtype cases, missing-plugin and unaligned-shape handling; host stubs only, no device arithmetic/timing validation')
+print(f'PASS: {count} example runs plus {conv3d_catlass_count} conv3d_catlass flag/bias/dtype cases, missing-plugin and unaligned-shape handling; host stubs only, no device arithmetic/timing validation')
 
 
-plugin = (root / 'examples/catlass/catlass_plugin.cpp').read_text()
-scheduler = plugin[plugin.index('namespace FconvCatlassGrid'):plugin.index('// Conv3D only uses')]
-with tempfile.TemporaryDirectory(prefix='catlass_grid_') as directory:
+plugin = (root / 'examples/conv3d_catlass/conv3d_catlass_plugin.cpp').read_text()
+scheduler = plugin[plugin.index('namespace Conv3dCatlassGrid'):plugin.index('// Conv3D only uses')]
+with tempfile.TemporaryDirectory(prefix='conv3d_catlass_grid_') as directory:
     source = Path(directory) / 'grid.cpp'
     source.write_text(r'''
 #include <cassert>
@@ -298,7 +298,7 @@ namespace Catlass {
 }
 // PRODUCTION_SCHEDULER
 int main() {
-    using namespace FconvCatlassGrid;
+    using namespace Conv3dCatlassGrid;
     for(unsigned cores : {1,8,20,24,32,40})
       for(unsigned n : {1,2,3})for(unsigned d : {1,2,18})
       for(unsigned c : {1,2,128})for(unsigned hw : {1,5,16,33,1024,5120}) {
@@ -342,6 +342,6 @@ int main() {
 '''.replace('// PRODUCTION_SCHEDULER', scheduler))
     executable = Path(directory) / 'grid'
     subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-I', str(root / 'examples/catlass'), str(source), '-o', str(executable)], check=True)
+                    '-I', str(root / 'examples/conv3d_catlass'), str(source), '-o', str(executable)], check=True)
     subprocess.run([str(executable)], check=True)
-print('PASS: CATLASS grid coverage and all-core assignment across 972 shapes/core counts, including balanced tails')
+print('PASS: conv3d_catlass grid coverage and all-core assignment across 972 shapes/core counts, including balanced tails')

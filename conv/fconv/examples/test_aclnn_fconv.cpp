@@ -28,7 +28,7 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
-#include "catlass/convolution_benchmark.hpp"
+#include "conv3d_catlass/convolution_benchmark.hpp"
 #include "mstx/ms_tools_ext.h"
 
 #define CHECK_RET(cond, return_expr) \
@@ -277,7 +277,7 @@ int aclnnFconvTest(
     std::unique_ptr<void, aclError (*)(void*)> deviceDataGoldenPtr(deviceDataGolden, aclrtFree);
     CHECK_RET(ret == ACL_SUCCESS, return ret);
 
-    // Bias values are exactly representable in all three dtypes. The native
+    // Bias values are exactly representable in all three dtypes. The conv3d_ops_nn
     // reference uses FP32 bias, including for BF16 input on 910B.
     void* deviceBias = nullptr;
     aclTensor* bias = nullptr;
@@ -352,7 +352,7 @@ int aclnnFconvTest(
     printf("m, n, k: %ld, %ld, %ld\n", gemmM, gemmN, gemmK);
 
     bool passed = true;
-    bool catlassFailed = false;
+    bool conv3d_catlassFailed = false;
     constexpr int kNumIters = 3;
     for (int iter = 0; iter < kNumIters; iter++) {
         uint64_t workspaceSize = 0;
@@ -387,7 +387,7 @@ int aclnnFconvTest(
         ret = aclrtSynchronizeStream(stream);
         CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
         // Explicit preprocessing microbenchmark: leave output untouched and
-        // report no convolution throughput or native/correctness comparison.
+        // report no convolution throughput or conv3d_ops_nn/correctness comparison.
         const char* preprocessStage = std::getenv("FCONV_BENCH_PREPROCESS");
         if (preprocessStage != nullptr && *preprocessStage != '\0') {
             if (iter == kNumIters - 1) {
@@ -418,8 +418,6 @@ int aclnnFconvTest(
 
             double tflops = 2.0 * N * Cout * Dout * Hout * Wout * Cin * Kd * Kh * Kw / 1e12;
 
-            std::cout << "Fconv time: " << elapsedMs << " ms" << std::endl;
-            std::cout << "Fconv TFLOP/s: " << (tflops / elapsedMs * 1e3) << " TFLOP/s" << std::endl;
 
             // ---- Correctness check against standard Convolution ----
             float baselineElapsedMs = 0.0f;
@@ -428,10 +426,10 @@ int aclnnFconvTest(
                 &baselineElapsedMs);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("executeBaselineConvolution failed. ERROR: %d\n", ret);
                            return ret);
-            std::cout << "Native convolution time: " << baselineElapsedMs << " ms" << std::endl;
-            std::cout << "Native convolution TFLOP/s: " << (tflops / baselineElapsedMs * 1e3) << " TFLOP/s"
+            std::cout << "\nconv3d_ops_nn\n-------------\n";
+            std::cout << "conv3d_ops_nn time: " << baselineElapsedMs << " ms" << std::endl;
+            std::cout << "conv3d_ops_nn TFLOP/s: " << (tflops / baselineElapsedMs * 1e3) << " TFLOP/s"
                       << std::endl;
-            std::cout << "Fconv speedup over native: " << (baselineElapsedMs / elapsedMs) << "x" << std::endl;
 
             // Compare result vs golden on host
             std::vector<T> goldenHost(size, EncodeValue<T>(0.0f, dataType));
@@ -442,22 +440,27 @@ int aclnnFconvTest(
                            return ret);
 
             if (runCatlass) {
+                std::cout << "\nconv3d_catlass\n--------------\n";
                 try {
-                    if (!FconvCatlass::Benchmark(shapeInput, shapeWeight, shapeResult, deviceDataA, deviceDataB,
-                                           goldenHost.data(), dataType, useBias, stream, tflops, elapsedMs)) {
-                        catlassFailed = true;
+                    if (!Conv3dCatlass::Benchmark(shapeInput, shapeWeight, shapeResult, deviceDataA, deviceDataB,
+                                           goldenHost.data(), dataType, useBias, stream, tflops, baselineElapsedMs)) {
+                        conv3d_catlassFailed = true;
                     }
                 } catch (const std::exception& error) {
-                    // Keep Native/Fconv results and their correctness status even
+                    // Keep conv3d_ops_nn/Fconv results and their correctness status even
                     // when the optional backend is unavailable or fails.
-                    catlassFailed = true;
-                    std::cout << "CATLASS failed: " << error.what() << std::endl;
+                    conv3d_catlassFailed = true;
+                    std::cout << "conv3d_catlass failed: " << error.what() << std::endl;
                 }
             }
 
+            std::cout << "\nFconv\n-----\n"
+                      << "Fconv time: " << elapsedMs << " ms\n"
+                      << "Fconv TFLOP/s: " << tflops / elapsedMs * 1e3 << " TFLOP/s\n"
+                      << "Fconv speedup over conv3d_ops_nn: " << baselineElapsedMs / elapsedMs << "x\n";
             const auto correctness = CompareConvolution(resultData.data(), goldenHost.data(), size, dataType);
             if (correctness.mismatches != 0) passed = false;
-            PrintConvolutionCheck(correctness, "Correctness check");
+            PrintConvolutionCheck(correctness, "Fconv correctness check");
             ret = aclrtSynchronizeStream(stream);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
         }
@@ -465,7 +468,7 @@ int aclnnFconvTest(
     ACL_CHECK(aclrtDestroyEvent(startEvent));
     ACL_CHECK(aclrtDestroyEvent(stopEvent));
     if (!passed) return ACL_ERROR_INTERNAL_ERROR;
-    return catlassFailed ? 500001 : ACL_SUCCESS;
+    return conv3d_catlassFailed ? 500001 : ACL_SUCCESS;
 }
 
 // Parses a comma-separated string like "1,128,258,258" into a vector<int64_t>
@@ -507,7 +510,7 @@ int main(int argc, char** argv)
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
-        if (argument == "--catlass") {
+        if (argument == "--conv3d_catlass") {
             runCatlass = true;
         } else if (argument == "--bias") {
             useBias = true;
@@ -531,7 +534,7 @@ int main(int argc, char** argv)
         } else if (argument == "--help" || argument == "-h") {
             std::cout << "Usage: " << argv[0]
                       << " [<N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout>]"
-                      << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching] [--zero-input] [--catlass] [--preprocess-only=input|weights|both]\n"
+                      << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching] [--zero-input] [--conv3d_catlass] [--preprocess-only=input|weights|both]\n"
                       << "Bias is enabled by default; --no-bias disables it. --bias uses input-dtype [Cout] bias unless --bias-dtype=fp32 is supplied.\n";
             return 0;
         } else if (argument.rfind("--", 0) == 0) {
@@ -543,7 +546,7 @@ int main(int argc, char** argv)
     }
     const char* preprocessing = std::getenv("FCONV_BENCH_PREPROCESS");
     if (runCatlass && preprocessing && *preprocessing) {
-        std::cerr << "--catlass cannot be combined with preprocessing-only mode.\n";
+        std::cerr << "--conv3d_catlass cannot be combined with preprocessing-only mode.\n";
         return 1;
     }
     if (explicitBias && explicitNoBias) {

@@ -1,4 +1,4 @@
-// Same fixed default tiles as CATLASS examples/shared_lib/.../conv_bias.cpp.
+// Same fixed default tiles as upstream CATLASS examples/shared_lib/.../conv_bias.cpp.
 #include <acl/acl.h>
 #include <cstdint>
 #include <iostream>
@@ -11,7 +11,7 @@
 #include "catlass/conv/kernel/conv3d_bias.hpp"
 #include "catlass/gemm/gemm_type.hpp"
 #include "catlass/layout/layout.hpp"
-namespace FconvCatlassGrid {
+namespace Conv3dCatlassGrid {
 struct Grid {
     uint32_t n, d, c1, hw;
     CATLASS_HOST_DEVICE uint32_t Tasks() const { return n * d * c1 * hw; }
@@ -34,7 +34,7 @@ CATLASS_HOST_DEVICE Grid Choose(uint32_t n, uint32_t d, uint32_t c1, uint32_t hw
     grid.n = Min(n, DivideUp(cores, grid.hw * grid.c1 * grid.d));
     return grid;
 }
-} // namespace FconvCatlassGrid
+} // namespace Conv3dCatlassGrid
 
 
 struct AllCoreSwizzle : Catlass::Conv::Block::Conv3dIdentityBlockSwizzle<3, 0> {
@@ -43,7 +43,7 @@ struct AllCoreSwizzle : Catlass::Conv::Block::Conv3dIdentityBlockSwizzle<3, 0> {
 
     CATLASS_DEVICE static Catlass::Conv3d6HdCoord Choose(Catlass::Conv3d6HdCoord shape)
     {
-        const auto grid = FconvCatlassGrid::Choose(shape.n(), shape.d(), shape.c1(), shape.hw(), AscendC::GetBlockNum());
+        const auto grid = Conv3dCatlassGrid::Choose(shape.n(), shape.d(), shape.c1(), shape.hw(), AscendC::GetBlockNum());
         return Catlass::Conv3d6HdCoord{grid.n, grid.d, grid.c1, grid.hw};
     }
 
@@ -51,7 +51,7 @@ struct AllCoreSwizzle : Catlass::Conv::Block::Conv3dIdentityBlockSwizzle<3, 0> {
     // count is close to an extent (e.g. 33 spatial positions on 32 cores).
     CATLASS_DEVICE Catlass::Conv3d6HdCoord GetDimStartIdx(Catlass::Conv3d6HdCoord coordinate)
     {
-        using FconvCatlassGrid::Start;
+        using Conv3dCatlassGrid::Start;
         return Catlass::Conv3d6HdCoord{Start(outShape.n(), loops.n(), coordinate.n()),
             Start(outShape.d(), loops.d(), coordinate.d()), Start(outShape.c1(), loops.c1(), coordinate.c1()),
             Start(outShape.hw(), loops.hw(), coordinate.hw())};
@@ -60,7 +60,7 @@ struct AllCoreSwizzle : Catlass::Conv::Block::Conv3dIdentityBlockSwizzle<3, 0> {
     CATLASS_DEVICE Catlass::Conv3d6HdCoord GetActualBlockShape(
         Catlass::Conv3d6HdCoord coordinate, Catlass::Conv3d6HdCoord start)
     {
-        using FconvCatlassGrid::Start;
+        using Conv3dCatlassGrid::Start;
         return Catlass::Conv3d6HdCoord{Start(outShape.n(), loops.n(), coordinate.n() + 1) - start.n(),
             Start(outShape.d(), loops.d(), coordinate.d() + 1) - start.d(),
             Start(outShape.c1(), loops.c1(), coordinate.c1() + 1) - start.c1(),
@@ -69,7 +69,7 @@ struct AllCoreSwizzle : Catlass::Conv::Block::Conv3dIdentityBlockSwizzle<3, 0> {
 };
 
 // Conv3D only uses Cube cores. Mark it explicitly instead of relying on the
-// compiler to infer the core type through the generic CATLASS adapter.
+// compiler to infer the core type through the generic conv3d_catlass adapter.
 template<class Kernel>
 CATLASS_GLOBAL __attribute__((aic)) void Conv3dKernel(typename Kernel::Params params)
 {
@@ -105,7 +105,7 @@ int Launch(const int64_t* x, const int64_t* w, void* input, void* weight,
     return ACL_SUCCESS;
 }
 
-extern "C" int FconvCatlassLaunchV2(const int64_t* x, const int64_t* w, void* input,
+extern "C" int Conv3dCatlassLaunchV2(const int64_t* x, const int64_t* w, void* input,
                                   void* weight, void* output, void* bias, int dtype, aclrtStream stream)
 {
     if (!bias) return 1;
@@ -114,16 +114,16 @@ extern "C" int FconvCatlassLaunchV2(const int64_t* x, const int64_t* w, void* in
     return ACL_ERROR_INVALID_PARAM;
 }
 
-extern "C" int FconvCatlassGetLaunchInfoV2(const int64_t* x, const int64_t* w, uint32_t* info)
+extern "C" int Conv3dCatlassGetLaunchInfoV2(const int64_t* x, const int64_t* w, uint32_t* info)
 {
     auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
     if (!platform || !platform->GetCoreNumAic()) return ACL_ERROR_INTERNAL_ERROR;
     const uint32_t cores = platform->GetCoreNumAic();
-    const auto grid = FconvCatlassGrid::Choose(x[0], x[2] - w[2] + 1, w[0] / 16,
+    const auto grid = Conv3dCatlassGrid::Choose(x[0], x[2] - w[2] + 1, w[0] / 16,
                                               (x[3] - w[3] + 1) * (x[4] - w[4] + 1), cores);
     info[0] = cores;
     info[1] = cores;
     info[2] = grid.Tasks();
-    info[3] = FconvCatlassGrid::Min(cores, grid.Tasks());
+    info[3] = Conv3dCatlassGrid::Min(cores, grid.Tasks());
     return ACL_SUCCESS;
 }

@@ -9,7 +9,7 @@ bash build.sh --run_example fconv eager cust --vendor_name=custom
 ```
 
 This creates `build/test_aclnn_fconv` and runs it with the default shapes.
-It compares Fconv against native `aclnnConvolution` and checks their outputs.
+It compares Fconv against conv3d_ops_nn `aclnnConvolution` and checks their outputs.
 To run it again with explicit shapes:
 
 ```bash
@@ -27,10 +27,10 @@ values exactly representable in all three types. Both tests use identical
 input, weight, and bias data; bias allocation and copying happen before timing.
 The output prints `bias = yes` or `bias = no`. `--help` lists the arguments.
 
-Build the optional CATLASS plugin with `bash conv/fconv/examples/catlass/build.sh`
-(after sourcing CANN; defaults to a sibling CATLASS checkout). For BF16/FP16 usage, see
-[CATLASS plugin build and usage](catlass/README.md). Its support files live
-together in `examples/catlass/`; the Fconv operator does not depend on them.
+Build the optional conv3d_catlass plugin with `bash conv/fconv/examples/conv3d_catlass/build.sh`
+(after sourcing CANN; defaults to a sibling conv3d_catlass checkout). For BF16/FP16 usage, see
+[conv3d_catlass plugin build and usage](conv3d_catlass/README.md). Its support files live
+together in `examples/conv3d_catlass/`; the Fconv operator does not depend on them.
 
 With no shapes supplied, the input, weight and output shapes above are used. Bias is enabled unless `--no-bias` is supplied. Throughput uses the existing convolution FLOP
 formula for both bias settings. A failed or non-finite correctness comparison
