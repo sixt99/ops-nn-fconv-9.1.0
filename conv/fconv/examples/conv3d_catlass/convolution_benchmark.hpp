@@ -16,10 +16,11 @@
 #include <acl/acl.h>
 #include <cstring>
 #include <limits>
+#include <iomanip>
 
-struct ConvolutionCheck {
-    int64_t matches = 0, mismatches = 0;
-    double mismatchPercent = 0, maxAbsError = 0, l2Error = 0;
+struct ConvolutionErrorStats {
+    uint64_t elements = 0, nonfiniteErrors = 0;
+    double meanAbsError = 0, varianceAbsError = 0;
 };
 
 inline float ReadConvolutionElement(const void* data, size_t index, aclDataType dtype)
@@ -33,37 +34,42 @@ inline float ReadConvolutionElement(const void* data, size_t index, aclDataType 
     return value;
 }
 
-inline ConvolutionCheck CompareConvolution(const void* actual, const void* conv3d_ops_nn, size_t size, aclDataType dtype)
+inline ConvolutionErrorStats MeasureConvolutionError(
+    const void* actual, const void* reference, size_t size, aclDataType dtype)
 {
-    const float atol = dtype == ACL_FLOAT ? 1e-3f : (dtype == ACL_FLOAT16 ? 5e-2f : 2e-1f);
-    const float rtol = dtype == ACL_FLOAT ? 1e-3f : (dtype == ACL_FLOAT16 ? 2e-2f : 5e-2f);
-    ConvolutionCheck result;
-    double squaredErrorSum = 0;
+    ConvolutionErrorStats result;
+    result.elements = size;
+    uint64_t finiteCount = 0;
+    double m2 = 0;
     for (size_t i = 0; i < size; ++i) {
-        const float a = ReadConvolutionElement(actual, i, dtype);
-        const float b = ReadConvolutionElement(conv3d_ops_nn, i, dtype);
-        const double error = std::isfinite(a) && std::isfinite(b)
-            ? std::fabs(static_cast<double>(a) - static_cast<double>(b))
-            : std::numeric_limits<double>::infinity();
-        if (error > result.maxAbsError) result.maxAbsError = error;
-        squaredErrorSum += error * error;
-        if (!std::isfinite(a) || !std::isfinite(b) || std::fabs(a - b) > atol + rtol * std::fabs(b)) {
-            ++result.mismatches;
-        } else {
-            ++result.matches;
+        const double a = ReadConvolutionElement(actual, i, dtype);
+        const double b = ReadConvolutionElement(reference, i, dtype);
+        if (!std::isfinite(a) || !std::isfinite(b)) {
+            ++result.nonfiniteErrors;
+            continue;
         }
+        const double error = std::fabs(a - b);
+        // Welford's algorithm; population variance of absolute errors.
+        const double delta = error - result.meanAbsError;
+        result.meanAbsError += delta / ++finiteCount;
+        m2 += delta * (error - result.meanAbsError);
     }
-    result.mismatchPercent = size ? 100.0 * result.mismatches / size : 0;
-    result.l2Error = std::sqrt(squaredErrorSum);
+    if (result.nonfiniteErrors) {
+        result.meanAbsError = result.varianceAbsError = std::numeric_limits<double>::infinity();
+    } else if (size) {
+        result.varianceAbsError = std::max(0.0, m2 / size);
+    }
     return result;
 }
 
-inline void PrintConvolutionCheck(const ConvolutionCheck& result, const char* label)
+inline void PrintConvolutionError(const ConvolutionErrorStats& result, const char* backend)
 {
-    std::cout << label << ' ' << (result.mismatches == 0 ? "PASSED" : "FAILED")
-              << " (" << result.mismatches << " mismatches (" << result.mismatchPercent << "%), "
-              << result.matches << " matches, max abs error=" << result.maxAbsError
-              << ", L2 error=" << result.l2Error << ")" << std::endl;
+    const auto precision = std::cout.precision();
+    std::cout << std::setprecision(10) << "  " << backend << " error statistics: elements=" << result.elements
+              << ", nonfinite errors=" << result.nonfiniteErrors
+              << ", mean abs error=" << result.meanAbsError
+              << ", variance abs error=" << result.varianceAbsError << "\n";
+    std::cout.precision(precision);
 }
 
 // Optional conv3d_catlass kernel loaded only when --conv3d_catlass is requested. Layout
@@ -147,33 +153,33 @@ inline size_t Elements(const std::vector<int64_t>& shape)
     return std::accumulate(shape.begin(), shape.end(), size_t{1}, std::multiplies<size_t>());
 }
 
-inline bool Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>& w,
+inline void Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>& w,
                       const std::vector<int64_t>& y, void* input, void* weight,
                       const void* conv3d_ops_nnReference, aclDataType dtype, bool hasBias, aclrtStream stream,
                       double workTflops, float opsNnMs)
 {
     if (dtype == ACL_FLOAT) {
-        std::cout << "conv3d_catlass FP32 is not available.\n";
-        return true;
+        std::cout << "  conv3d_catlass FP32 is not available.\n";
+        return;
     }
     if (!hasBias) {
-        std::cout << "conv3d_catlass skipped: convolution without bias is not supported.\n";
-        return true;
+        std::cout << "  conv3d_catlass skipped: convolution without bias is not supported.\n";
+        return;
     }
     for (const auto* shape : {&x, &w, &y}) {
         if (shape->size() != 5) throw std::runtime_error("conv3d_catlass requires five dimensions");
         for (int64_t dimension : *shape) {
             if (dimension <= 0 || dimension > 65535) {
-                std::cout << "conv3d_catlass skipped: dimensions must be in [1, 65535].\n";
-                return true;
+                std::cout << "  conv3d_catlass skipped: dimensions must be in [1, 65535].\n";
+                return;
             }
         }
     }
     // This adapter uses conv3d_catlass's exact 16-channel blocked layouts. Do not
     // silently pad and change the workload for unaligned pointwise cases.
     if (x[1] % 16 || w[0] % 16) {
-        std::cout << "conv3d_catlass skipped: Cin and Cout must be multiples of 16.\n";
-        return true;
+        std::cout << "  conv3d_catlass skipped: Cin and Cout must be multiples of 16.\n";
+        return;
     }
     const int64_t expectedD = x[2] - w[2] + 1;
     if (x[1] != w[1] || y != std::vector<int64_t>{x[0], w[0], expectedD, x[3] - w[3] + 1, x[4] - w[4] + 1}) {
@@ -183,8 +189,8 @@ inline bool Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>&
     const int64_t hi = std::min(x[3], 16 / y[4] + 1 + w[3]);
     const int64_t l1Bytes = w[3] * w[4] * 512 + hi * x[4] * 32 + 64;
     if (l1Bytes >= 524288) {
-        std::cout << "conv3d_catlass skipped: fixed tiling exceeds the documented L1 capacity.\n";
-        return true;
+        std::cout << "  conv3d_catlass skipped: fixed tiling exceeds the documented L1 capacity.\n";
+        return;
     }
     Library library;
     using Launch = int (*)(const int64_t*, const int64_t*, void*, void*, void*, void*, int, aclrtStream);
@@ -230,7 +236,7 @@ inline bool Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>&
     try {
         for (int iteration = 0; iteration < 3; ++iteration) {
             // 0xffff is NaN in both FP16 and BF16: missing writes must fail
-            // correctness instead of accidentally reusing warm-up output.
+            // error statistics instead of accidentally reusing warm-up output.
             Check(aclrtMemset(packedOutput.data, Elements(y) * 2, 0xff, Elements(y) * 2), "conv3d_catlass output sentinel");
             packInput.Prepare();
             packWeight.Prepare();
@@ -254,14 +260,14 @@ inline bool Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>&
         throw;
     }
     if (!(elapsed > 0) || !std::isfinite(elapsed)) throw std::runtime_error("Invalid conv3d_catlass event timing");
-    std::cout << "conv3d_catlass time: " << elapsed << " ms\n"
-              << "conv3d_catlass TFLOP/s: " << workTflops / elapsed * 1e3 << " TFLOP/s\n"
-              << "conv3d_catlass speedup over conv3d_ops_nn: " << opsNnMs / elapsed << "x\n";
-    std::cout << "conv3d_catlass cores: available=" << info[0] << ", launched=" << info[1]
+    std::cout << "  conv3d_catlass time: " << elapsed << " ms\n"
+              << "  conv3d_catlass TFLOP/s: " << workTflops / elapsed * 1e3 << " TFLOP/s\n"
+              << "  conv3d_catlass speedup over conv3d_ops_nn: " << opsNnMs / elapsed << "x\n";
+    std::cout << "  conv3d_catlass cores: available=" << info[0] << ", launched=" << info[1]
               << ", tasks=" << info[2] << ", cores_with_tasks=" << info[3] << std::endl;
     const aclrtEvent boundaries[] = {start.data, inputStop.data, weightStop.data, kernelStop.data, stop.data};
     const char* labels[] = {"input packing", "weight packing", "kernel", "output unpacking"};
-    std::cout << "conv3d_catlass breakdown (ms): ";
+    std::cout << "  conv3d_catlass breakdown (ms): ";
     for (int stage = 0; stage < 4; ++stage) {
         float stageMs = 0;
         Check(aclrtEventElapsedTime(&stageMs, boundaries[stage], boundaries[stage + 1]), "conv3d_catlass stage timing");
@@ -272,8 +278,7 @@ inline bool Benchmark(const std::vector<int64_t>& x, const std::vector<int64_t>&
     const size_t count = Elements(y), bytes = count * sizeof(uint16_t);
     std::vector<uint16_t> actual(count);
     Check(aclrtMemcpy(actual.data(), bytes, output.data, bytes, ACL_MEMCPY_DEVICE_TO_HOST), "conv3d_catlass result download");
-    const auto correctness = CompareConvolution(actual.data(), conv3d_ops_nnReference, count, dtype);
-    PrintConvolutionCheck(correctness, "conv3d_catlass correctness check");
-    return correctness.mismatches == 0;
+    const auto errors = MeasureConvolutionError(actual.data(), conv3d_ops_nnReference, count, dtype);
+    PrintConvolutionError(errors, "conv3d_catlass");
 }
 } // namespace Conv3dCatlass

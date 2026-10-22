@@ -22,8 +22,8 @@ and unsupported shapes print a skip message; conv3d_ops_nn/Fconv still run.
 
 conv3d_catlass uses fixed internal tiles and distributes work across Cube cores.
 Its reported time includes input/weight packing, convolution, and output
-unpacking, with two warm-ups before one timed call. Correctness is checked
-against conv3d_ops_nn using the same checks as Fconv.
+unpacking, with two warm-ups before one timed call. Absolute-error mean and population variance are reported
+against conv3d_ops_nn, using the same statistics as Fconv and no tolerance threshold.
 
 `bash conv/fconv/pytorch/setup.sh` also attempts this build at the end.
 If the plugin cannot be built, it prints a message and leaves Fconv setup successful.

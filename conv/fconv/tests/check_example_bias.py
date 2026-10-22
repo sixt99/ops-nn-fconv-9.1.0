@@ -7,6 +7,8 @@ from pathlib import Path
 import os
 import subprocess
 import tempfile
+import re
+import math
 
 root = Path(__file__).resolve().parents[1]
 stub = r'''
@@ -125,6 +127,22 @@ with tempfile.TemporaryDirectory(prefix='fconv_example_bias_') as tmp:
         header=folder/name
         header.parent.mkdir(parents=True,exist_ok=True)
         header.write_text(stub if name=='acl/acl.h' else '#include "acl/acl.h"\n')
+    stats_source=folder/'error_stats.cpp'
+    stats_source.write_text(r'''#include "conv3d_catlass/convolution_benchmark.hpp"
+int main() {
+    float actual[] = {0,-1,3,0}, reference[] = {0,0,1,4};
+    auto stats = MeasureConvolutionError(actual, reference, 4, ACL_FLOAT);
+    assert(stats.elements == 4 && stats.nonfiniteErrors == 0);
+    assert(std::fabs(stats.meanAbsError - 1.75) < 1e-12);
+    assert(std::fabs(stats.varianceAbsError - 2.1875) < 1e-12);
+    actual[2] = std::numeric_limits<float>::quiet_NaN();
+    stats = MeasureConvolutionError(actual, reference, 4, ACL_FLOAT);
+    assert(stats.nonfiniteErrors == 1 && std::isinf(stats.meanAbsError) && std::isinf(stats.varianceAbsError));
+}
+''')
+    stats_exe=folder/'error_stats'
+    subprocess.run(['g++','-std=c++17','-I',str(folder),'-I',str(root/'examples'),str(stats_source),'-o',str(stats_exe)],check=True)
+    subprocess.run([str(stats_exe)],check=True)
     executable=folder/'example'
     subprocess.run(['g++','-std=c++17','-O1','-fsanitize=address,undefined','-fno-omit-frame-pointer',
                     '-I',str(folder),str(root/'examples/test_aclnn_fconv.cpp'),'-o',str(executable)],check=True)
@@ -203,25 +221,35 @@ extern "C" int Conv3dCatlassLaunchV2(const int64_t* x,const int64_t* w,void* inp
                 assert result.stdout.count(f'CONV3D_CATLASS_TEST bias={int(flag=="--bias")}')==3,result.stdout
                 assert 'conv3d_catlass time: 1 ms' in result.stdout
                 assert 'conv3d_catlass TFLOP/s:' in result.stdout
-                assert 'conv3d_catlass correctness check PASSED' in result.stdout
+                assert 'conv3d_catlass error statistics: elements=256, nonfinite errors=0, mean abs error=0, variance abs error=0' in result.stdout
                 assert 'conv3d_catlass cores: available=20, launched=20, tasks=20, cores_with_tasks=20' in result.stdout
                 for stage in ('input packing', 'weight packing', 'kernel', 'output unpacking'):
                     assert f'{stage}=' in result.stdout
                 assert 'conv3d_catlass breakdown (ms):' in result.stdout
+            for line in result.stdout.splitlines():
+                if line.startswith(('conv3d_ops_nn ', 'conv3d_catlass ', 'Fconv ')):
+                    raise AssertionError('Unindented backend line: '+line)
             conv3d_catlass_count+=1
     for dtype in ('bf16','fp16'):
         for bad in ('finite','nan','partial'):
             result=subprocess.run([str(executable),'1,32,3,3,18','16,32,3,3,3','1,16,1,1,16',
                                    dtype,'--bias','--conv3d_catlass'],
                                   env={**conv3d_catlass_env,'FCONV_TEST_CONV3D_CATLASS_BAD_OUTPUT':bad},text=True,capture_output=True)
-            assert result.returncode==500001%256,result.stdout+result.stderr
-            assert 'conv3d_catlass correctness check FAILED (1 mismatches' in result.stdout
-            assert '\nFconv correctness check PASSED' in result.stdout
+            assert result.returncode==0,result.stdout+result.stderr
+            stats = re.search(r'conv3d_catlass error statistics: elements=256, nonfinite errors=(\d+), mean abs error=([^,]+), variance abs error=([^\s]+)', result.stdout)
+            assert stats,result.stdout
+            nonfinite, mean, variance = int(stats[1]), float(stats[2]), float(stats[3])
+            if bad == 'finite':
+                assert nonfinite == 0 and math.isclose(mean, 101/256, rel_tol=1e-8)
+                assert math.isclose(variance, 101**2 * 255 / 256**2, rel_tol=1e-8)
+            else:
+                assert nonfinite == 1 and math.isinf(mean) and math.isinf(variance)
+            assert 'Fconv error statistics: elements=256, nonfinite errors=0, mean abs error=0, variance abs error=0' in result.stdout
             assert 'conv3d_catlass time:' in result.stdout
     result=subprocess.run([str(executable),'1,32,1,1,16','16,32,1,1,1','1,16,1,1,16',
                            'bf16','--bias','--conv3d_catlass'],env={**env,'FCONV_CONV3D_CATLASS_LIBRARY':str(folder/'missing.so')},
                           text=True,capture_output=True)
-    assert result.returncode==500001%256 and 'conv3d_catlass failed:' in result.stdout,result.stdout+result.stderr
+    assert result.returncode==500001%256 and 'conv3d_catlass execution error:' in result.stdout,result.stdout+result.stderr
     assert 'conv3d_ops_nn time:' in result.stdout and 'Fconv time:' in result.stdout
     result=subprocess.run([str(executable),'1,32,3,3,18','16,32,3,3,3','1,16,1,1,16',
                            'bf16','--bias','--conv3d_catlass'],env={**conv3d_catlass_env,'FCONV_TEST_CONV3D_CATLASS_FAIL':'1'},
@@ -238,7 +266,11 @@ extern "C" int Conv3dCatlassLaunchV2(const int64_t* x,const int64_t* w,void* inp
             for flags in ([],['--no-bias'],['--bias'],['--bias','--bias-dtype=fp32'],['--bias','--bias-dtype=matching'],['--bias','--zero-input']):
                 result=subprocess.run([str(executable),*shapes,dtype,*flags],env=env,text=True,capture_output=True)
                 assert result.returncode==0, result.stdout+result.stderr
-                assert 'Fconv correctness check PASSED' in result.stdout
+                assert 'Fconv error statistics:' in result.stdout
+                assert 'mean abs error=0, variance abs error=0' in result.stdout
+                assert 'PASSED' not in result.stdout and 'FAILED' not in result.stdout
+                assert 'aclnnFconvTest failed' not in result.stdout
+                assert result.stdout.index('\nconv3d_ops_nn\n') < result.stdout.index('\nFconv\n')
                 assert ('bias = no' if '--no-bias' in flags else 'bias = yes') in result.stdout
                 if '--no-bias' not in flags:
                     expected_dtype='fp32' if '--bias-dtype=fp32' in flags else dtype
@@ -247,7 +279,8 @@ extern "C" int Conv3dCatlassLaunchV2(const int64_t* x,const int64_t* w,void* inp
     for bad in ('nan','finite'):
         result=subprocess.run([str(executable),'1,32,1,1,16','16,32,1,1,1','1,16,1,1,16','--bias'],
                               env={**env,'FCONV_TEST_BAD_BASELINE':bad},text=True,capture_output=True)
-        assert result.returncode!=0 and 'Fconv correctness check FAILED' in result.stdout
+        assert result.returncode==0 and 'Fconv error statistics:' in result.stdout
+        assert ('nonfinite errors=1' if bad=='nan' else 'nonfinite errors=0') in result.stdout
     for dtype in ('fp32','fp16','bf16'):
         for stage in ('input','weights','both'):
             result=subprocess.run([str(executable),'1,32,3,3,18','16,32,3,3,3','1,16,1,1,16',
@@ -256,7 +289,7 @@ extern "C" int Conv3dCatlassLaunchV2(const int64_t* x,const int64_t* w,void* inp
             assert result.returncode==0, result.stdout+result.stderr
             assert f'Fconv preprocessing stage: {stage}' in result.stdout
             assert 'Fconv preprocessing time: 1 ms' in result.stdout
-            assert 'TFLOP/s' not in result.stdout and 'Fconv correctness check' not in result.stdout
+            assert 'TFLOP/s' not in result.stdout and 'Fconv error statistics:' not in result.stdout
             assert 'conv3d_ops_nn time' not in result.stdout
             count+=1
     for flags in (['--bias','--no-bias'],['--unknown'],['1,2','1,2'],['--preprocess-only=unknown'],

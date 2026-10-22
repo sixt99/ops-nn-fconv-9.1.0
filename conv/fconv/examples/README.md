@@ -9,7 +9,7 @@ bash build.sh --run_example fconv eager cust --vendor_name=custom
 ```
 
 This creates `build/test_aclnn_fconv` and runs it with the default shapes.
-It compares Fconv against conv3d_ops_nn `aclnnConvolution` and checks their outputs.
+It compares Fconv against conv3d_ops_nn `aclnnConvolution` and reports output error statistics.
 To run it again with explicit shapes:
 
 ```bash
@@ -28,13 +28,15 @@ input, weight, and bias data; bias allocation and copying happen before timing.
 The output prints `bias = yes` or `bias = no`. `--help` lists the arguments.
 
 Build the optional conv3d_catlass plugin with `bash conv/fconv/examples/conv3d_catlass/build.sh`
-(after sourcing CANN; defaults to a sibling conv3d_catlass checkout). For BF16/FP16 usage, see
+(after sourcing CANN; defaults to a sibling CATLASS checkout). For BF16/FP16 usage, see
 [conv3d_catlass plugin build and usage](conv3d_catlass/README.md). Its support files live
 together in `examples/conv3d_catlass/`; the Fconv operator does not depend on them.
 
 With no shapes supplied, the input, weight and output shapes above are used. Bias is enabled unless `--no-bias` is supplied. Throughput uses the existing convolution FLOP
-formula for both bias settings. A failed or non-finite correctness comparison
-returns a nonzero exit status.
+formula for both bias settings. Error reporting uses the mean and population
+variance of absolute elementwise differences against conv3d_ops_nn, without a
+tolerance threshold or verdict. Nonfinite values are counted and make both
+statistics infinite. Only execution errors cause a nonzero exit status.
 
 Fconv uses contiguous DMA and row Gather for weight preparation in BF16,
 FP16, and FP32. `--preprocess-only=input|weights|both` measures preparation

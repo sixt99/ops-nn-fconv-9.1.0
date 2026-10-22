@@ -351,7 +351,6 @@ int aclnnFconvTest(
     const int64_t gemmK = Cin * Kd * Kh * Kw;
     printf("m, n, k: %ld, %ld, %ld\n", gemmM, gemmN, gemmK);
 
-    bool passed = true;
     bool conv3d_catlassFailed = false;
     constexpr int kNumIters = 3;
     for (int iter = 0; iter < kNumIters; iter++) {
@@ -427,8 +426,8 @@ int aclnnFconvTest(
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("executeBaselineConvolution failed. ERROR: %d\n", ret);
                            return ret);
             std::cout << "\nconv3d_ops_nn\n-------------\n";
-            std::cout << "conv3d_ops_nn time: " << baselineElapsedMs << " ms" << std::endl;
-            std::cout << "conv3d_ops_nn TFLOP/s: " << (tflops / baselineElapsedMs * 1e3) << " TFLOP/s"
+            std::cout << "  conv3d_ops_nn time: " << baselineElapsedMs << " ms" << std::endl;
+            std::cout << "  conv3d_ops_nn TFLOP/s: " << (tflops / baselineElapsedMs * 1e3) << " TFLOP/s"
                       << std::endl;
 
             // Compare result vs golden on host
@@ -442,32 +441,28 @@ int aclnnFconvTest(
             if (runCatlass) {
                 std::cout << "\nconv3d_catlass\n--------------\n";
                 try {
-                    if (!Conv3dCatlass::Benchmark(shapeInput, shapeWeight, shapeResult, deviceDataA, deviceDataB,
-                                           goldenHost.data(), dataType, useBias, stream, tflops, baselineElapsedMs)) {
-                        conv3d_catlassFailed = true;
-                    }
+                    Conv3dCatlass::Benchmark(shapeInput, shapeWeight, shapeResult, deviceDataA, deviceDataB,
+                                            goldenHost.data(), dataType, useBias, stream, tflops, baselineElapsedMs);
                 } catch (const std::exception& error) {
-                    // Keep conv3d_ops_nn/Fconv results and their correctness status even
+                    // Keep conv3d_ops_nn/Fconv measurements even
                     // when the optional backend is unavailable or fails.
                     conv3d_catlassFailed = true;
-                    std::cout << "conv3d_catlass failed: " << error.what() << std::endl;
+                    std::cout << "  conv3d_catlass execution error: " << error.what() << std::endl;
                 }
             }
 
             std::cout << "\nFconv\n-----\n"
-                      << "Fconv time: " << elapsedMs << " ms\n"
-                      << "Fconv TFLOP/s: " << tflops / elapsedMs * 1e3 << " TFLOP/s\n"
-                      << "Fconv speedup over conv3d_ops_nn: " << baselineElapsedMs / elapsedMs << "x\n";
-            const auto correctness = CompareConvolution(resultData.data(), goldenHost.data(), size, dataType);
-            if (correctness.mismatches != 0) passed = false;
-            PrintConvolutionCheck(correctness, "Fconv correctness check");
+                      << "  Fconv time: " << elapsedMs << " ms\n"
+                      << "  Fconv TFLOP/s: " << tflops / elapsedMs * 1e3 << " TFLOP/s\n"
+                      << "  Fconv speedup over conv3d_ops_nn: " << baselineElapsedMs / elapsedMs << "x\n";
+            const auto errors = MeasureConvolutionError(resultData.data(), goldenHost.data(), size, dataType);
+            PrintConvolutionError(errors, "Fconv");
             ret = aclrtSynchronizeStream(stream);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
         }
     }
     ACL_CHECK(aclrtDestroyEvent(startEvent));
     ACL_CHECK(aclrtDestroyEvent(stopEvent));
-    if (!passed) return ACL_ERROR_INTERNAL_ERROR;
     return conv3d_catlassFailed ? 500001 : ACL_SUCCESS;
 }
 
@@ -610,6 +605,6 @@ int main(int argc, char** argv)
     }
     // The test's local smart pointers must free device resources before reset.
     Finalize(deviceId, stream);
-    CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnFconvTest failed. ERROR: %d\n", ret); return ret);
+    if (ret != ACL_SUCCESS) return ret;
     return 0;
 }
