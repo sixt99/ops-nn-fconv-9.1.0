@@ -10,7 +10,7 @@ source conv/fconv/pytorch/setup.sh
 
 Requirements and installation: [Python setup](conv/fconv/pytorch/README.md).
 
-- [Standalone comparison](conv/fconv/examples/README.md)
-- [conv3d_catlass plugin](conv/fconv/examples/conv3d_catlass/README.md)
+- [Fconv correctness test](conv/fconv/examples/README.md)
+- [Multi-backend benchmarks](../multimodal-profiling/benchmark/convolution/README.md)
 - [Upstream ops-nn documentation](docs/README.md)
 - [License](LICENSE)

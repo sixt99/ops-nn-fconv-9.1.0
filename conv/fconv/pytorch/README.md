@@ -14,9 +14,6 @@ Setup rebuilds and installs the operator and Python package, then builds and
 runs the standalone test. It replaces previous Fconv vendor installations and
 backups; `custom_nn` must be dedicated to Fconv. CANN write access is required.
 
-Setup also attempts the [conv3d_catlass build](../examples/conv3d_catlass/README.md).
-Failure to build that optional plugin does not fail Fconv installation.
-
 Source `setup.sh` in each new terminal to load the environment without rebuilding.
 See [test arguments](../examples/README.md) and the
 [inference bridge](../../../../multimodal-profiling/fconv/README.md).

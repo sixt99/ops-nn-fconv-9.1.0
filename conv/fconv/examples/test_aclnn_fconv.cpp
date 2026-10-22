@@ -28,8 +28,8 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
-#include "conv3d_catlass/convolution_benchmark.hpp"
-#include "mstx/ms_tools_ext.h"
+#include <algorithm>
+#include <iomanip>
 
 #define CHECK_RET(cond, return_expr) \
     do {                             \
@@ -50,9 +50,120 @@
         }                                                   \
     } while (0)
 
+struct ConvolutionErrorStats {
+    uint64_t elements = 0, nonfiniteErrors = 0;
+    double meanAbsError = 0, varianceAbsError = 0;
+};
+
+inline float ReadConvolutionElement(const void* data, size_t index, aclDataType dtype)
+{
+    if (dtype == ACL_FLOAT) return static_cast<const float*>(data)[index];
+    const uint16_t bits = static_cast<const uint16_t*>(data)[index];
+    if (dtype == ACL_FLOAT16) return aclFloat16ToFloat(bits);
+    const uint32_t full = static_cast<uint32_t>(bits) << 16;
+    float value;
+    std::memcpy(&value, &full, sizeof(value));
+    return value;
+}
+
+inline ConvolutionErrorStats MeasureConvolutionError(
+    const void* actual, const void* reference, size_t size, aclDataType dtype)
+{
+    ConvolutionErrorStats result;
+    result.elements = size;
+    uint64_t finiteCount = 0;
+    double m2 = 0;
+    for (size_t i = 0; i < size; ++i) {
+        const double a = ReadConvolutionElement(actual, i, dtype);
+        const double b = ReadConvolutionElement(reference, i, dtype);
+        if (!std::isfinite(a) || !std::isfinite(b)) {
+            ++result.nonfiniteErrors;
+            continue;
+        }
+        const double error = std::fabs(a - b);
+        // Welford's algorithm; population variance of absolute errors.
+        const double delta = error - result.meanAbsError;
+        result.meanAbsError += delta / ++finiteCount;
+        m2 += delta * (error - result.meanAbsError);
+    }
+    if (result.nonfiniteErrors) {
+        result.meanAbsError = result.varianceAbsError = std::numeric_limits<double>::infinity();
+    } else if (size) {
+        result.varianceAbsError = std::max(0.0, m2 / size);
+    }
+    return result;
+}
+
+inline void PrintConvolutionError(const ConvolutionErrorStats& result, const char* backend,
+                                  std::ostream& output = std::cout)
+{
+    const auto precision = output.precision();
+    output << std::setprecision(10) << "  " << backend << " error statistics: elements=" << result.elements
+              << ", nonfinite errors=" << result.nonfiniteErrors
+              << ", mean abs error=" << result.meanAbsError
+              << ", variance abs error=" << result.varianceAbsError << "\n";
+    output.precision(precision);
+}
+
+
 // aclnn cubeMathType=3 (USE_HF32): force FP32 convolution inputs through HF32.
 constexpr int8_t kCubeMathTypeUseHf32 = 3;
 constexpr int8_t kCubeMathTypeKeepDtype = 0;
+
+int executeBaselineConvolution(
+    aclTensor* input, aclTensor* weight, aclTensor* bias, aclTensor* golden, aclIntArray* strides, aclIntArray* pads,
+    aclIntArray* dilations, aclIntArray* outPads, const std::vector<int64_t>& shapeResult,
+    aclrtStream& stream, aclDataType dataType, float* elapsedMs)
+{
+    constexpr int kNumIters = 3;
+    aclrtEvent startEvent{nullptr};
+    aclrtEvent stopEvent{nullptr};
+    ACL_CHECK(aclrtCreateEventWithFlag(&startEvent, ACL_EVENT_TIME_LINE));
+    ACL_CHECK(aclrtCreateEventWithFlag(&stopEvent, ACL_EVENT_TIME_LINE));
+
+    for (int iter = 0; iter < kNumIters; ++iter) {
+        uint64_t workspaceSize = 0;
+        aclOpExecutor* executor = nullptr;
+
+        // Use explicit HF32 for an apples-to-apples comparison with FConv's HF32 MMADs.
+        auto ret = aclnnConvolutionGetWorkspaceSize(
+            input, weight, bias, strides, pads, dilations,
+            false, // transposed
+            outPads,
+            1, // groups
+            golden,
+            dataType == ACL_FLOAT ? kCubeMathTypeUseHf32 : kCubeMathTypeKeepDtype,
+            &workspaceSize, &executor);
+        CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnConvolutionGetWorkspaceSize failed. ERROR: %d\n", ret);
+                       return ret);
+
+        void* workspaceAddr = nullptr;
+        std::unique_ptr<void, aclError (*)(void*)> workspaceAddrPtr(nullptr, aclrtFree);
+        const uint64_t runtimeWorkspaceSize = (workspaceSize == 0) ? 1 : workspaceSize;
+        ret = aclrtMalloc(&workspaceAddr, runtimeWorkspaceSize, ACL_MEM_MALLOC_HUGE_FIRST);
+        CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("allocate workspace failed. ERROR: %d\n", ret); return ret);
+        workspaceAddrPtr.reset(workspaceAddr);
+
+        if (iter == kNumIters - 1) {
+            ACL_CHECK(aclrtRecordEvent(startEvent, stream));
+        }
+        ret = aclnnConvolution(workspaceAddr, runtimeWorkspaceSize, executor, stream);
+        CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnConvolution failed. ERROR: %d\n", ret); return ret);
+        if (iter == kNumIters - 1) {
+            ACL_CHECK(aclrtRecordEvent(stopEvent, stream));
+        }
+
+        ret = aclrtSynchronizeStream(stream);
+        CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
+    }
+
+    ACL_CHECK(aclrtEventElapsedTime(elapsedMs, startEvent, stopEvent));
+    ACL_CHECK(aclrtDestroyEvent(startEvent));
+    ACL_CHECK(aclrtDestroyEvent(stopEvent));
+
+    return ACL_SUCCESS;
+}
+
 
 uint16_t FloatToBf16(float value)
 {
@@ -150,64 +261,11 @@ void Finalize(int32_t deviceId, aclrtStream& stream)
     aclFinalize();
 }
 
-int executeBaselineConvolution(
-    aclTensor* input, aclTensor* weight, aclTensor* bias, aclTensor* golden, aclIntArray* strides, aclIntArray* pads,
-    aclIntArray* dilations, aclIntArray* outPads, const std::vector<int64_t>& shapeResult,
-    aclrtStream& stream, aclDataType dataType, float* elapsedMs)
-{
-    constexpr int kNumIters = 3;
-    aclrtEvent startEvent{nullptr};
-    aclrtEvent stopEvent{nullptr};
-    ACL_CHECK(aclrtCreateEventWithFlag(&startEvent, ACL_EVENT_TIME_LINE));
-    ACL_CHECK(aclrtCreateEventWithFlag(&stopEvent, ACL_EVENT_TIME_LINE));
-
-    for (int iter = 0; iter < kNumIters; ++iter) {
-        uint64_t workspaceSize = 0;
-        aclOpExecutor* executor = nullptr;
-
-        // Use explicit HF32 for an apples-to-apples comparison with FConv's HF32 MMADs.
-        auto ret = aclnnConvolutionGetWorkspaceSize(
-            input, weight, bias, strides, pads, dilations,
-            false, // transposed
-            outPads,
-            1, // groups
-            golden,
-            dataType == ACL_FLOAT ? kCubeMathTypeUseHf32 : kCubeMathTypeKeepDtype,
-            &workspaceSize, &executor);
-        CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnConvolutionGetWorkspaceSize failed. ERROR: %d\n", ret);
-                       return ret);
-
-        void* workspaceAddr = nullptr;
-        std::unique_ptr<void, aclError (*)(void*)> workspaceAddrPtr(nullptr, aclrtFree);
-        const uint64_t runtimeWorkspaceSize = (workspaceSize == 0) ? 1 : workspaceSize;
-        ret = aclrtMalloc(&workspaceAddr, runtimeWorkspaceSize, ACL_MEM_MALLOC_HUGE_FIRST);
-        CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("allocate workspace failed. ERROR: %d\n", ret); return ret);
-        workspaceAddrPtr.reset(workspaceAddr);
-
-        if (iter == kNumIters - 1) {
-            ACL_CHECK(aclrtRecordEvent(startEvent, stream));
-        }
-        ret = aclnnConvolution(workspaceAddr, runtimeWorkspaceSize, executor, stream);
-        CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnConvolution failed. ERROR: %d\n", ret); return ret);
-        if (iter == kNumIters - 1) {
-            ACL_CHECK(aclrtRecordEvent(stopEvent, stream));
-        }
-
-        ret = aclrtSynchronizeStream(stream);
-        CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
-    }
-
-    ACL_CHECK(aclrtEventElapsedTime(elapsedMs, startEvent, stopEvent));
-    ACL_CHECK(aclrtDestroyEvent(startEvent));
-    ACL_CHECK(aclrtDestroyEvent(stopEvent));
-
-    return ACL_SUCCESS;
-}
 
 template <typename T>
 int aclnnFconvTest(
     std::vector<int64_t> shapeInput, std::vector<int64_t> shapeWeight, std::vector<int64_t> shapeResult,
-    aclrtStream& stream, aclDataType dataType, bool useBias, bool matchingBias, bool zeroInput, bool runCatlass)
+    aclrtStream& stream, aclDataType dataType, bool useBias, bool matchingBias, bool zeroInput)
 {
     aclError ret = ACL_SUCCESS;
     // [SIXTE]
@@ -351,7 +409,6 @@ int aclnnFconvTest(
     const int64_t gemmK = Cin * Kd * Kh * Kw;
     printf("m, n, k: %ld, %ld, %ld\n", gemmM, gemmN, gemmK);
 
-    bool conv3d_catlassFailed = false;
     constexpr int kNumIters = 3;
     for (int iter = 0; iter < kNumIters; iter++) {
         uint64_t workspaceSize = 0;
@@ -438,32 +495,20 @@ int aclnnFconvTest(
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("copy golden from device to host failed. ERROR: %d\n", ret);
                            return ret);
 
-            if (runCatlass) {
-                std::cout << "\nconv3d_catlass\n--------------\n";
-                try {
-                    Conv3dCatlass::Benchmark(shapeInput, shapeWeight, shapeResult, deviceDataA, deviceDataB,
-                                            goldenHost.data(), dataType, useBias, stream, tflops, baselineElapsedMs);
-                } catch (const std::exception& error) {
-                    // Keep conv3d_ops_nn/Fconv measurements even
-                    // when the optional backend is unavailable or fails.
-                    conv3d_catlassFailed = true;
-                    std::cout << "  conv3d_catlass execution error: " << error.what() << std::endl;
-                }
-            }
-
-            std::cout << "\nFconv\n-----\n"
+            std::ostream& report = std::cout;
+            report << "\nFconv\n-----\n"
                       << "  Fconv time: " << elapsedMs << " ms\n"
                       << "  Fconv TFLOP/s: " << tflops / elapsedMs * 1e3 << " TFLOP/s\n"
                       << "  Fconv speedup over conv3d_ops_nn: " << baselineElapsedMs / elapsedMs << "x\n";
             const auto errors = MeasureConvolutionError(resultData.data(), goldenHost.data(), size, dataType);
-            PrintConvolutionError(errors, "Fconv");
+            PrintConvolutionError(errors, "Fconv", report);
             ret = aclrtSynchronizeStream(stream);
             CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclrtSynchronizeStream failed. ERROR: %d\n", ret); return ret);
         }
     }
     ACL_CHECK(aclrtDestroyEvent(startEvent));
     ACL_CHECK(aclrtDestroyEvent(stopEvent));
-    return conv3d_catlassFailed ? 500001 : ACL_SUCCESS;
+    return ACL_SUCCESS;
 }
 
 // Parses a comma-separated string like "1,128,258,258" into a vector<int64_t>
@@ -489,14 +534,13 @@ void PrintShape(const std::string& name, const std::vector<int64_t>& shape)
 
 int main(int argc, char** argv)
 {
-    std::vector<int64_t> shapeInput = {1,1024,20,42,130};
-    std::vector<int64_t> shapeWeight = {2048,1024,3,3,3};
-    std::vector<int64_t> shapeResult = {1,2048,18,40,128};
+    std::vector<int64_t> shapeInput = {1,32,3,3,18};
+    std::vector<int64_t> shapeWeight = {16,32,3,3,3};
+    std::vector<int64_t> shapeResult = {1,16,1,1,16};
 
 
     std::string dtypeName = "fp32";
 
-    bool runCatlass = false;
     bool useBias = true;
     bool matchingBias = true;
     bool zeroInput = false;
@@ -505,9 +549,7 @@ int main(int argc, char** argv)
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
-        if (argument == "--conv3d_catlass") {
-            runCatlass = true;
-        } else if (argument == "--bias") {
+        if (argument == "--bias") {
             useBias = true;
             explicitBias = true;
         } else if (argument == "--bias-dtype=matching") {
@@ -529,7 +571,7 @@ int main(int argc, char** argv)
         } else if (argument == "--help" || argument == "-h") {
             std::cout << "Usage: " << argv[0]
                       << " [<N,C,D,H,W> <Cout,Cin,Kd,Kh,Kw> <N,Cout,Dout,Hout,Wout>]"
-                      << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching] [--zero-input] [--conv3d_catlass] [--preprocess-only=input|weights|both]\n"
+                      << " [fp32|fp16|bf16] [--bias|--no-bias] [--bias-dtype=fp32|matching] [--zero-input] [--preprocess-only=input|weights|both]\n"
                       << "Bias is enabled by default; --no-bias disables it. --bias uses input-dtype [Cout] bias unless --bias-dtype=fp32 is supplied.\n";
             return 0;
         } else if (argument.rfind("--", 0) == 0) {
@@ -538,11 +580,6 @@ int main(int argc, char** argv)
         } else {
             positional.push_back(argument);
         }
-    }
-    const char* preprocessing = std::getenv("FCONV_BENCH_PREPROCESS");
-    if (runCatlass && preprocessing && *preprocessing) {
-        std::cerr << "--conv3d_catlass cannot be combined with preprocessing-only mode.\n";
-        return 1;
     }
     if (explicitBias && explicitNoBias) {
         std::cerr << "Choose either --bias or --no-bias.\n";
@@ -599,9 +636,9 @@ int main(int argc, char** argv)
     CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("Init acl failed. ERROR: %d\n", ret); return ret);
 
     if (dataType == ACL_FLOAT) {
-        ret = aclnnFconvTest<float>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias, zeroInput, runCatlass);
+        ret = aclnnFconvTest<float>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias, zeroInput);
     } else {
-        ret = aclnnFconvTest<uint16_t>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias, zeroInput, runCatlass);
+        ret = aclnnFconvTest<uint16_t>(shapeInput, shapeWeight, shapeResult, stream, dataType, useBias, matchingBias, zeroInput);
     }
     // The test's local smart pointers must free device resources before reset.
     Finalize(deviceId, stream);
