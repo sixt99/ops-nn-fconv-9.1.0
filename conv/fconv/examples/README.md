@@ -27,7 +27,8 @@ values exactly representable in all three types. Both tests use identical
 input, weight, and bias data; bias allocation and copying happen before timing.
 The output prints `bias = yes` or `bias = no`. `--help` lists the arguments.
 
-For optional BF16/FP16 comparison with CATLASS, see
+Build the optional CATLASS plugin with `bash conv/fconv/examples/catlass/build.sh`
+(after sourcing CANN; defaults to a sibling CATLASS checkout). For BF16/FP16 usage, see
 [CATLASS plugin build and usage](catlass/README.md). Its support files live
 together in `examples/catlass/`; the Fconv operator does not depend on them.
 

@@ -1,6 +1,6 @@
 # Optional CATLASS Conv3D comparison
 
-The integration contains `CMakeLists.txt`, `catlass_plugin.cpp` (kernel and
+The integration contains `build.sh`, `CMakeLists.txt`, `catlass_plugin.cpp` (kernel and
 scheduler), and `convolution_benchmark.hpp` (host setup, timing, and shared
 correctness checks), plus this README. CATLASS headers are used directly,
 without generated or patched copies.
@@ -12,17 +12,22 @@ Native result as Fconv, using the exact same tolerance and error-statistic code.
 
 Build the optional plugin separately in a CANN environment with the ASC compiler:
 
-If `build/catlass` was previously configured from the old `benchmark/catlass`
-location, use a fresh build directory and adjust the build/library paths below;
-CMake caches the source directory.
+From the Fconv repository root, after sourcing your CANN environment:
 
 ```bash
-source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
-cmake -S conv/fconv/examples/catlass -B build/catlass \
-  -DCATLASS_ROOT=/workspace/catlass -DCMAKE_BUILD_TYPE=Release
-cmake --build build/catlass -j
-export FCONV_CATLASS_LIBRARY="$PWD/build/catlass/libfconv_catlass.so"
+bash conv/fconv/examples/catlass/build.sh
+export FCONV_CATLASS_LIBRARY="$PWD/build/catlass-current/libfconv_catlass.so"
 ```
+
+The helper defaults to a sibling `../catlass` checkout. To use another location:
+
+```bash
+bash conv/fconv/examples/catlass/build.sh /path/to/catlass
+```
+
+You can also set `CATLASS_ROOT`. The helper works from any working directory,
+builds into `build/catlass-current`, and prints the export command after success.
+It uses the existing CATLASS checkout without downloading or modifying it.
 
 Rebuild `test_aclnn_fconv` using the usual example build. CATLASS is loaded at
 runtime only when requested; ordinary runs do not need the plugin. Manual host
