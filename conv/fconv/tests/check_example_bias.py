@@ -157,7 +157,7 @@ with tempfile.TemporaryDirectory(prefix='fconv_example_bias_') as tmp:
             assert 'conv3d_ops_nn time' not in result.stdout
             count+=1
     for flags in (['--bias','--no-bias'],['--unknown'],['1,2','1,2'],['--preprocess-only=unknown'],
-                  ['--conv3d_catlass'], ['--conv3d_ascendc'], ['--conv3d_flaggems']):
+                  ['--catlass'], ['--ascendc']):
         result=subprocess.run([str(executable),*flags],env=env,capture_output=True)
         assert result.returncode!=0
     result=subprocess.run([str(executable),'--help'],env=env,text=True,capture_output=True)
