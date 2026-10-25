@@ -15,6 +15,9 @@
 
 #include "fconv.h"
 #include "kernel_operator.h"
+// CANN's generated mixed-core wrapper calls matmul::clearWorkspace.
+// Keep its declaration available even though Fconv uses direct MMAD.
+#include "lib/matmul_intf.h"
 #include "fconv_input_pack.h"
 #include "fconv_weight_gather.h"
 #include "fconv_output_init.h"
