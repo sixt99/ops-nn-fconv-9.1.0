@@ -18,15 +18,19 @@ class FconvTests(unittest.TestCase):
         torch.testing.assert_close(fconv3d(input, weight, bias, padding=1), expected)
         self.assertEqual(get_stats().fallback_reasons, {"not_npu": 1})
 
-    def test_pointwise_npu(self) -> None:
-        input = torch.randn(1, 32, 2, 4, 16, dtype=torch.float32, device="npu")
-        weight = torch.randn(16, 32, 1, 1, 1, dtype=torch.float32, device="npu")
-        expected = torch.nn.functional.conv3d(input, weight)
-        actual = fconv3d(input, weight, strict=True)
-        torch.testing.assert_close(
-            actual.cpu(), expected.cpu(), rtol=5e-3, atol=5e-3
-        )
-        self.assertEqual(get_stats().fconv_calls, 1)
+    def test_pointwise_uses_native_fallback(self) -> None:
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for with_bias in (False, True):
+                with self.subTest(dtype=dtype, bias=with_bias):
+                    reset_stats()
+                    x = torch.randn(1, 32, 2, 4, 16, dtype=dtype, device="npu")
+                    w = torch.randn(16, 32, 1, 1, 1, dtype=dtype, device="npu")
+                    bias = torch.randn(16, dtype=dtype, device="npu") if with_bias else None
+                    expected = torch.nn.functional.conv3d(x, w, bias)
+                    actual = fconv3d(x, w, bias)
+                    torch.testing.assert_close(actual.cpu(), expected.cpu())
+                    self.assertEqual(get_stats().fconv_calls, 0)
+                    self.assertEqual(get_stats().fallback_reasons, {"direct_kw_not_3": 1})
 
     def test_direct_npu(self) -> None:
         input = torch.randn(1, 32, 3, 18, 18, dtype=torch.float32, device="npu")
@@ -64,12 +68,8 @@ class FconvTests(unittest.TestCase):
         self.assertEqual(get_stats().fconv_calls, 1)
 
     def test_fused_bias_broadcast_and_reduction(self) -> None:
-        # Channel tails, spatial tails, multiple pointwise tiles, and split
-        # direct reductions. A different bias on each channel catches axis bugs.
+        # Split direct reductions and distinct per-channel bias catch axis bugs.
         cases = [
-            ((1, 16, 1, 6, 6), (16, 16, 1, 1, 1)),
-            ((1, 32, 1, 12, 12), (17, 32, 1, 1, 1)),
-            ((1, 160, 1, 8, 32), (144, 160, 1, 1, 1)),
             ((1, 32, 5, 7, 18), (16, 32, 3, 3, 3)),
             ((1, 288, 3, 3, 18), (144, 288, 3, 3, 3)),
         ]

@@ -17,3 +17,6 @@ backups; `custom_nn` must be dedicated to Fconv. CANN write access is required.
 Source `setup.sh` in each new terminal to load the environment without rebuilding.
 See [test arguments](../examples/README.md) and the
 [inference bridge](../../../../multimodal-profiling/fconv/README.md).
+
+Fconv supports spatial convolutions with kernel width 3. The Python bridge routes
+1×1×1 convolutions to native ops-nn; the custom operator has no pointwise path.

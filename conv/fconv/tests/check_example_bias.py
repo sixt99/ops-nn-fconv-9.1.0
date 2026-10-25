@@ -124,8 +124,7 @@ with tempfile.TemporaryDirectory(prefix='fconv_example_bias_') as tmp:
                  'dtype = fp32', 'bias = yes', 'bias dtype = fp32'):
         assert line in result.stdout,result.stdout+result.stderr
     count=0
-    for shapes in [('1,32,1,1,16','16,32,1,1,1','1,16,1,1,16'),
-                   ('1,32,3,3,18','16,32,3,3,3','1,16,1,1,16')]:
+    for shapes in [('1,32,3,3,18','16,32,3,3,3','1,16,1,1,16')]:
         for dtype in ('fp32','fp16','bf16'):
             for flags in ([],['--no-bias'],['--bias'],['--bias','--bias-dtype=fp32'],['--bias','--bias-dtype=matching'],['--bias','--zero-input']):
                 result=subprocess.run([str(executable),*shapes,dtype,*flags],env=env,text=True,capture_output=True)
@@ -141,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix='fconv_example_bias_') as tmp:
                     assert f'bias dtype = {expected_dtype}' in result.stdout
                 count+=1
     for bad in ('nan','finite'):
-        result=subprocess.run([str(executable),'1,32,1,1,16','16,32,1,1,1','1,16,1,1,16','--bias'],
+        result=subprocess.run([str(executable),'1,32,3,3,18','16,32,3,3,3','1,16,1,1,16','--bias'],
                               env={**env,'FCONV_TEST_BAD_BASELINE':bad},text=True,capture_output=True)
         assert result.returncode==0 and 'Fconv error statistics:' in result.stdout
         assert ('nonfinite errors=1' if bad=='nan' else 'nonfinite errors=0') in result.stdout

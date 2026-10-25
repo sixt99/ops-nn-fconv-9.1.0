@@ -14,30 +14,14 @@
  */
 
 #include "fconv.h"
-#define ASCENDC_CUBE_ONLY
-#include "lib/matmul_intf.h"
 #include "kernel_operator.h"
 #include "fconv_input_pack.h"
 #include "fconv_weight_gather.h"
-#include "fconv_bias.h"
 #include "fconv_output_init.h"
 #include <type_traits>
 
 using namespace AscendC;
 
-// Use the MDL template for the large pointwise GEMM. Compared with the basic
-// Norm template it pipelines the L1/L0 movement more aggressively. Keep
-// intrinsicsCheck enabled because the ND B row is Dout * Hout * Wout and may
-// exceed the 16-bit MTE2 instruction limit. Unit flags reduce synchronization
-// overhead without changing the matrix layout or numerical operation.
-constexpr static auto FCONV_POINTWISE_MM_CFG = GetMDLConfig(true, false, 0, false, false, false, true);
-// Pass enUnitFlag=false directly, as in the SDK's CO1-output example.
-// An unannotated lambda would be a host function calling device-only APIs.
-constexpr static auto FCONV_BIAS_MM_CFG = GetNormalConfig(
-    true, false, false, BatchMode::BATCH_LESS_THAN_L1, true,
-    IterateOrder::UNDEF, ScheduleType::INNER_PRODUCT, false);
-
-#include "fconv_pointwise_bias.h"
 
 // Load one flattened Hout x Wout tile into L0B. Each iteration moves one
 // C0 x 16 B fractal. Wout and tile boundaries are 16-element aligned,
@@ -133,66 +117,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
     REGISTER_TILING_DEFAULT(FconvTilingData);
     GET_TILING_DATA(tilingData, tiling);
 
-    if constexpr (schMode == FCONV_TPL_SCH_MODE_POINTWISE_MATMUL) {
-        // The template tiling key selects AIC_ONLY. Keep this guard because
-        // executing an ASCENDC_CUBE_ONLY Matmul implementation on AIV corrupts C.
-        if ASCEND_IS_AIV {
-            return;
-        }
-        const AscendC::tiling::TCubeTiling* mmTiling = &tilingData.mmTiling;
-        if (tilingData.hasBias) {
-            if (tilingData.biasIsFp32) {
-                FconvPointwiseWithBias<InputT, WeightT, OutputT, float>(x, filter, bias, y, mmTiling);
-            } else {
-                FconvPointwiseWithBias<InputT, WeightT, OutputT, OutputT>(x, filter, bias, y, mmTiling);
-            }
-            return;
-        }
-        const uint32_t blockIdx = AscendC::GetBlockIdx();
-        if (blockIdx >= mmTiling->usedCoreNum) {
-            return;
-        }
-
-        AscendC::GlobalTensor<WeightT> weightsGm;
-        AscendC::GlobalTensor<InputT> inputGm;
-        AscendC::GlobalTensor<OutputT> outputGm;
-        weightsGm.SetGlobalBuffer(reinterpret_cast<__gm__ WeightT*>(filter), mmTiling->M * mmTiling->Ka);
-        inputGm.SetGlobalBuffer(reinterpret_cast<__gm__ InputT*>(x), mmTiling->Kb * mmTiling->N);
-        outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(y), mmTiling->M * mmTiling->N);
-
-        const uint32_t mBlockCount = (mmTiling->M + mmTiling->singleCoreM - 1) / mmTiling->singleCoreM;
-        const uint32_t mBlock = blockIdx % mBlockCount;
-        const uint32_t nBlock = blockIdx / mBlockCount;
-        const uint64_t mOffset = static_cast<uint64_t>(mBlock) * mmTiling->singleCoreM;
-        const uint64_t nOffset = static_cast<uint64_t>(nBlock) * mmTiling->singleCoreN;
-        const uint32_t currentM = static_cast<uint32_t>(
-            mmTiling->M - mOffset < mmTiling->singleCoreM ? mmTiling->M - mOffset : mmTiling->singleCoreM);
-        const uint32_t currentN = static_cast<uint32_t>(
-            mmTiling->N - nOffset < mmTiling->singleCoreN ? mmTiling->N - nOffset : mmTiling->singleCoreN);
-
-        AscendC::TPipe pipe;
-        matmul::Matmul<
-            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, WeightT>,
-            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, InputT>,
-            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, OutputT>,
-            matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>, FCONV_POINTWISE_MM_CFG>
-            mm;
-        REGIST_MATMUL_OBJ(&pipe, GetSysWorkSpacePtr(), mm, mmTiling);
-        mm.SetOrgShape(mmTiling->M, mmTiling->N, mmTiling->Ka, mmTiling->Kb);
-        if (currentM < mmTiling->singleCoreM || currentN < mmTiling->singleCoreN) {
-            mm.SetTail(currentM, currentN);
-        }
-        mm.SetTensorA(weightsGm[mOffset * mmTiling->Ka], false);
-        mm.SetTensorB(inputGm[nOffset], false);
-        if constexpr (sizeof(InputT) == sizeof(float)) {
-            AscendC::SetHF32Mode(true);
-        }
-        mm.IterateAll(outputGm[mOffset * mmTiling->N + nOffset]);
-        mm.End();
-        if constexpr (sizeof(InputT) == sizeof(float)) {
-            AscendC::SetHF32Mode(false);
-        }
-    } else if constexpr (schMode == FCONV_TPL_SCH_MODE_DIRECT) {
+    if constexpr (schMode == FCONV_TPL_SCH_MODE_DIRECT) {
         const uint64_t l1Bytes = tilingData.l1Bytes;
         const uint64_t l0cBytes = tilingData.l0cBytes;
         const int64_t N = tilingData.N;
@@ -259,13 +184,13 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
 
         AscendC::TPipe pipe;
 
-        // [Cout * Cin, taps] -> [taps, Cout * Cin]. A single tap is already in order.
+        // [Cout * Cin, taps] -> [taps, Cout * Cin].
         const uint64_t weightTaps = static_cast<uint64_t>(Kd) * Kh * Kw;
         constexpr uint64_t GM_BLOCK_ELEMENTS = 32 / sizeof(WeightT);
         const uint64_t weightsWorkspaceElements =
             (weightTaps * static_cast<uint64_t>(Cout) * Cin + GM_BLOCK_ELEMENTS - 1u) / GM_BLOCK_ELEMENTS *
             GM_BLOCK_ELEMENTS;
-        __gm__ WeightT* weightsTransposed = weightTaps == 1 ? weights : reinterpret_cast<__gm__ WeightT*>(workspace);
+        __gm__ WeightT* weightsTransposed = reinterpret_cast<__gm__ WeightT*>(workspace);
         AscendC::GlobalTensor<WeightT> weightsTransposedGm;
         weightsTransposedGm.SetGlobalBuffer(weightsTransposed, weightTaps * Cout * Cin);
 
@@ -282,7 +207,7 @@ __global__ __aicore__ void fconv(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADD
                     pipe, inputGm, inputPackedGm, static_cast<uint64_t>(N), static_cast<uint64_t>(Cin),
                     static_cast<uint64_t>(Din) * Hin * Win, tilingData.inputPackSpatialTile);
             }
-            if (weightTaps > 1 && tilingData.preprocessBenchmark != 1) {
+            if (tilingData.preprocessBenchmark != 1) {
                 // Only workers that owned input tiles initialized this TPipe.
                 // Reclaim their UB before the independent weight task; idle
                 // workers can enter it without paying for a redundant reset.

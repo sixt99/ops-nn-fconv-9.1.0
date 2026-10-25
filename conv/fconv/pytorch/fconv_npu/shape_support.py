@@ -17,16 +17,15 @@ def shape_unsupported_reason(input_shape, weight_shape):
     if any(value <= 0 for value in output):
         return "kernel_larger_than_input"
 
-    if kernel != (1, 1, 1):
-        if kernel[2] != 3:
-            return "direct_kw_not_3"
-        if input_shape[1] % 32:
-            return "direct_cin_unaligned"
-        if weight_shape[0] % 16:
-            return "direct_cout_unaligned"
-        if output[2] < 16 or output[2] % 16:
-            return "direct_wout_unaligned"
-        if spatial[2] > 65535:
-            return "direct_win_too_large"
+    if kernel[2] != 3:
+        return "direct_kw_not_3"
+    if input_shape[1] % 32:
+        return "direct_cin_unaligned"
+    if weight_shape[0] % 16:
+        return "direct_cout_unaligned"
+    if output[2] < 16 or output[2] % 16:
+        return "direct_wout_unaligned"
+    if spatial[2] > 65535:
+        return "direct_win_too_large"
     return None
 

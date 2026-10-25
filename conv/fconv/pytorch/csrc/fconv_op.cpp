@@ -32,20 +32,16 @@ void check_supported(const at::Tensor& input, const at::Tensor& weight,
                 "fconv: input and weight must share float32, float16, or bfloat16 dtype");
     TORCH_CHECK(input.size(0) == 1, "fconv: the current kernel requires batch size N=1");
 
-    const bool pointwise =
-        weight.size(2) == 1 && weight.size(3) == 1 && weight.size(4) == 1;
-    if (!pointwise) {
-        TORCH_CHECK(weight.size(4) == 3,
-                    "fconv: the direct path requires kernel width Kw=3");
-        TORCH_CHECK(input.size(1) % 32 == 0,
-                    "fconv: the direct path requires Cin to be a multiple of 32");
-        TORCH_CHECK(weight.size(0) % 16 == 0,
-                    "fconv: the direct path requires Cout to be a multiple of 16");
-        TORCH_CHECK(sizes[4] >= 16 && sizes[4] % 16 == 0,
-                    "fconv: the direct path requires Wout >= 16 and divisible by 16");
-        TORCH_CHECK(input.size(4) <= 65535,
-                    "fconv: the direct path requires Win <= 65535");
-    }
+    TORCH_CHECK(weight.size(4) == 3,
+                "fconv: the direct path requires kernel width Kw=3");
+    TORCH_CHECK(input.size(1) % 32 == 0,
+                "fconv: the direct path requires Cin to be a multiple of 32");
+    TORCH_CHECK(weight.size(0) % 16 == 0,
+                "fconv: the direct path requires Cout to be a multiple of 16");
+    TORCH_CHECK(sizes[4] >= 16 && sizes[4] % 16 == 0,
+                "fconv: the direct path requires Wout >= 16 and divisible by 16");
+    TORCH_CHECK(input.size(4) <= 65535,
+                "fconv: the direct path requires Win <= 65535");
 }
 
 void check_bias(const at::Tensor& input, const at::Tensor& weight,

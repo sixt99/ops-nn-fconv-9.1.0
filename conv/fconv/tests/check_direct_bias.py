@@ -128,7 +128,7 @@ int main() {
 with tempfile.TemporaryDirectory(prefix='fconv_bias_direct_') as tmp:
     path = Path(tmp)
     (path/'test.cpp').write_text((root/'tests/bias_host_stub.h').read_text() +
-        (root/'op_kernel/fconv_bias.h').read_text() + (root/'op_kernel/fconv_output_init.h').read_text() +
+        (root/'op_kernel/fconv_output_init.h').read_text() +
         helpers + wrapper + body + '\n}\n' + main)
     subprocess.run(['g++','-std=c++17','-O1','-Wall','-Wextra','-fsanitize=address,undefined',
                     '-fno-omit-frame-pointer',str(path/'test.cpp'),'-o',str(path/'test')],check=True)

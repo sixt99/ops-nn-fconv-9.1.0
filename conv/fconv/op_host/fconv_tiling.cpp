@@ -25,8 +25,6 @@
 #include "fconv/op_kernel/fconv_tiling_data.h"
 #include "fconv/op_kernel/fconv_tiling_key.h"
 #include "tiling/platform/platform_ascendc.h"
-#include "tiling/matrix/matmul_tiling.h"
-#include "matmul/bmm_tiling.h"
 
 
 namespace optiling {
@@ -35,13 +33,9 @@ struct FconvCompileInfo {};
 
 namespace {
 constexpr uint32_t FCONV_DIRECT_TILING_KEY = 0;
-constexpr uint32_t FCONV_POINTWISE_MATMUL_TILING_KEY = 1;
 constexpr uint32_t FCONV_DEFAULT_BLOCK_DIM = 20;
 constexpr uint32_t FCONV_MAX_BLOCK_DIM = 20;
 constexpr char FCONV_BLOCK_DIM_ENV[] = "FCONV_BLOCK_DIM";
-constexpr int64_t FCONV_MATMUL_N_ALIGNMENT = 16;
-constexpr int64_t FCONV_WIDE_N_THRESHOLD = 65536;
-constexpr int64_t FCONV_WIDE_N_TO_M_RATIO = 8;
 constexpr size_t FCONV_WORKSPACE_NUM = 1;
 constexpr size_t FCONV_DIM_NUM = 5;
 constexpr size_t DIM_N = 0;
@@ -141,16 +135,13 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                 return ge::GRAPH_FAILED);
     const uint64_t elementBytes = dataType == ge::DT_FLOAT ? sizeof(float) : sizeof(uint16_t);
     const uint64_t c0 = 32u / elementBytes;
-    const auto matmulDataType = dataType == ge::DT_FLOAT ? matmul_tiling::DataType::DT_FLOAT :
-        (dataType == ge::DT_FLOAT16 ? matmul_tiling::DataType::DT_FLOAT16 : matmul_tiling::DataType::DT_BF16);
     tilingData.totalLength = GetShapeElementCount(yShape);
     const int64_t filterElementCount = GetShapeElementCount(filterShape);
     OP_CHECK_IF(tilingData.totalLength <= 0 || filterElementCount <= 0,
                 OP_LOGE(context->GetNodeName(), "Invalid input shape for Fconv tiling."),
                 return ge::GRAPH_FAILED);
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    // The direct-convolution path uses one AIC and two AIVs per block. The
-    // pointwise path below is a pure multicore Matmul and uses AICs only.
+    // Direct convolution uses one AIC and two AIVs per block.
     const uint32_t requestedBlockDim = GetFconvBlockDim();
     uint32_t blockDim = requestedBlockDim;
     OP_CHECK_IF(blockDim == 0,
@@ -192,7 +183,6 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
         tilingData.biasIsFp32 = biasDesc->GetDataType() == ge::DT_FLOAT;
     }
 
-    const bool isPointwise = tilingData.Kd == 1 && tilingData.Kh == 1 && tilingData.Kw == 1;
     const char* benchmarkStage = std::getenv("FCONV_BENCH_PREPROCESS");
     if (benchmarkStage != nullptr && *benchmarkStage != '\0') {
         if (std::strcmp(benchmarkStage, "input") == 0) tilingData.preprocessBenchmark = 1;
@@ -202,17 +192,8 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
             OP_LOGE(context->GetNodeName(), "Invalid FCONV_BENCH_PREPROCESS (input, weights, both).");
             return ge::GRAPH_FAILED;
         }
-        OP_CHECK_IF(isPointwise, OP_LOGE(context->GetNodeName(),
-                    "Preprocessing benchmark requires non-pointwise convolution."), return ge::GRAPH_FAILED);
     }
-    const uint32_t tilingKey = isPointwise ?
-        FCONV_POINTWISE_MATMUL_TILING_KEY : FCONV_DIRECT_TILING_KEY;
-    OP_CHECK_IF(isPointwise &&
-                    (tilingData.N != 1 || tilingData.Din != tilingData.Dout ||
-                     tilingData.Hin != tilingData.Hout || tilingData.Win != tilingData.Wout),
-                OP_LOGE(context->GetNodeName(),
-                        "Fconv pointwise Matmul requires N=1 and identical input/output spatial dimensions."),
-                return ge::GRAPH_FAILED);
+    const uint32_t tilingKey = FCONV_DIRECT_TILING_KEY;
 
     // Workspace
     auto *workspaceSizes = context->GetWorkspaceSizes(FCONV_WORKSPACE_NUM);
@@ -244,7 +225,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
         static_cast<size_t>(tilingData.Cin) * static_cast<size_t>(tilingData.Din) *
         static_cast<size_t>(tilingData.Hin) * static_cast<size_t>(tilingData.Win) * elementBytes;
     const size_t packedInputAlignedBytes = (packedInputBytes + 31u) / 32u * 32u;
-    const size_t usrSize = isPointwise ? 0 : weightsAlignedBytes + packedInputAlignedBytes;
+    const size_t usrSize = weightsAlignedBytes + packedInputAlignedBytes;
     // System workspace.
     // Report target-platform capacities, not currently free allocation space.
     using CoreMemType = platform_ascendc::CoreMemType;
@@ -253,7 +234,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
     ascendcPlatform.GetCoreMemSize(CoreMemType::L0_B, tilingData.l0bBytes);
     ascendcPlatform.GetCoreMemSize(CoreMemType::L0_C, tilingData.l0cBytes);
     ascendcPlatform.GetCoreMemSize(CoreMemType::UB, tilingData.ubBytes);
-    if (!isPointwise) {
+    {
         // Mode 3 splits K in two; each K half must still contain complete cube blocks.
         const bool woutIsFractalAligned = tilingData.Wout >= 16 && tilingData.Wout % 16 == 0;
         OP_CHECK_IF(tilingData.N != 1 || tilingData.Cin <= 0 || tilingData.Cout <= 0 ||
@@ -278,7 +259,7 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
                     OP_LOGE(context->GetNodeName(), "Fconv mode 3 tiles do not fit the reported L1/L0 capacities."),
                     return ge::GRAPH_FAILED);
     }
-    if (!isPointwise) {
+    {
         // Four UB buffers are used by the 16-row TransDataTo5HD packer.
         // One instruction supports at most 255 groups of C0 spatial elements.
         const uint64_t inputSpatial = static_cast<uint64_t>(tilingData.Din) * tilingData.Hin * tilingData.Win;
@@ -351,93 +332,6 @@ static ge::graphStatus FconvTilingFunc(gert::TilingContext* context)
 
 
 
-    if (isPointwise && tilingData.hasBias) {
-        matmul_tiling::MultiCoreMatmulTiling mmTilingApi(ascendcPlatform);
-        const int64_t baseM = std::min<int64_t>(128, (m + 15) / 16 * 16);
-        const int64_t baseN = std::min<int64_t>(128, (n + 15) / 16 * 16);
-        mmTilingApi.SetDim(1);
-        mmTilingApi.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmulDataType);
-        mmTilingApi.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmulDataType);
-        mmTilingApi.SetCType(matmul_tiling::TPosition::CO1, matmul_tiling::CubeFormat::NZ,
-                            matmul_tiling::DataType::DT_FLOAT);
-        mmTilingApi.SetOrgShape(m, n, k);
-        mmTilingApi.SetShape(m, n, k);
-        mmTilingApi.SetSingleShape(baseM, baseN, k);
-        mmTilingApi.SetFixSplit(baseM, baseN);
-        mmTilingApi.EnableBias(false); // We seed the M-axis bias in user-managed L0C.
-        mmTilingApi.SetBufferSpace(static_cast<int64_t>(tilingData.l1Bytes) - 4096, -1, -1);
-        OP_CHECK_IF(mmTilingApi.GetTiling(tilingData.mmTiling) == -1 ||
-                        tilingData.mmTiling.baseM != baseM || tilingData.mmTiling.baseN != baseN ||
-                        tilingData.mmTiling.singleCoreM != baseM || tilingData.mmTiling.singleCoreN != baseN,
-                    OP_LOGE(context->GetNodeName(), "Fconv bias Matmul requires one base tile per iteration."),
-                    return ge::GRAPH_FAILED);
-        blockDim = std::min<int64_t>(requestedBlockDim, ((m + baseM - 1) / baseM) * ((n + baseN - 1) / baseN));
-    } else if (isPointwise) {
-        matmul_tiling::MultiCoreMatmulTiling mmTilingApi(ascendcPlatform);
-        mmTilingApi.SetDim(requestedBlockDim);
-        mmTilingApi.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                            matmulDataType);
-        mmTilingApi.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                            matmulDataType);
-        mmTilingApi.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND,
-                            matmulDataType);
-        mmTilingApi.SetOrgShape(m, n, k);
-        mmTilingApi.SetShape(m, n, k);
-        mmTilingApi.EnableBias(false);
-        mmTilingApi.SetBufferSpace(-1, -1, -1);
-
-        // Match the MDL template used by the kernel and traverse M first so a
-        // B tile remains reusable while successive output-channel tiles are
-        // computed. This is important because B is the large operand for a
-        // pointwise convolution with a wide spatial dimension.
-        const matmul_tiling::MatmulConfigParams mmConfig(
-            1, false, matmul_tiling::ScheduleType::INNER_PRODUCT,
-            matmul_tiling::MatrixTraverse::FIRSTM, false);
-        mmTilingApi.SetMatmulConfigParams(mmConfig);
-        OP_CHECK_IF(mmTilingApi.SetTraverse(matmul_tiling::MatrixTraverse::FIRSTM) == -1,
-                    OP_LOGE(context->GetNodeName(), "Fconv pointwise Matmul traversal setup failed."),
-                    return ge::GRAPH_FAILED);
-
-        // For a very wide B matrix, splitting both M and N makes every M
-        // partition reread a large part of B. Keep all M rows on each AIC and
-        // distribute disjoint, aligned N ranges instead. A is much smaller and
-        // can be served efficiently through L2 while B is read only once.
-        const bool useWideNSplit = n >= FCONV_WIDE_N_THRESHOLD &&
-            n / FCONV_WIDE_N_TO_M_RATIO >= m;
-        if (useWideNSplit) {
-            const int64_t nPerCore = (n + requestedBlockDim - 1) / requestedBlockDim;
-            const int64_t alignedNPerCore =
-                (nPerCore + FCONV_MATMUL_N_ALIGNMENT - 1) /
-                FCONV_MATMUL_N_ALIGNMENT * FCONV_MATMUL_N_ALIGNMENT;
-            OP_CHECK_IF(mmTilingApi.SetSingleShape(m, alignedNPerCore, k) == -1,
-                        OP_LOGE(context->GetNodeName(), "Fconv wide-N Matmul core split setup failed."),
-                        return ge::GRAPH_FAILED);
-        }
-        OP_CHECK_IF(mmTilingApi.GetTiling(tilingData.mmTiling) == -1,
-                    OP_LOGE(context->GetNodeName(), "Fconv pointwise Matmul tiling generation failed."),
-                    return ge::GRAPH_FAILED);
-        blockDim = tilingData.mmTiling.usedCoreNum;
-        OP_CHECK_IF(blockDim == 0 || blockDim > requestedBlockDim,
-                    OP_LOGE(context->GetNodeName(), "Fconv pointwise Matmul produced an invalid core count."),
-                    return ge::GRAPH_FAILED);
-        OP_LOGI(context->GetNodeName(),
-                "Fconv pointwise Matmul tiling: wideN=%d usedCore=%d single=(%d,%d,%d) "
-                "base=(%d,%d,%d) step=(%d,%d,%d,%d) depth=(%d,%d)",
-                static_cast<int32_t>(useWideNSplit),
-                static_cast<int32_t>(tilingData.mmTiling.usedCoreNum),
-                static_cast<int32_t>(tilingData.mmTiling.singleCoreM),
-                static_cast<int32_t>(tilingData.mmTiling.singleCoreN),
-                static_cast<int32_t>(tilingData.mmTiling.singleCoreK),
-                static_cast<int32_t>(tilingData.mmTiling.baseM),
-                static_cast<int32_t>(tilingData.mmTiling.baseN),
-                static_cast<int32_t>(tilingData.mmTiling.baseK),
-                static_cast<int32_t>(tilingData.mmTiling.stepM),
-                static_cast<int32_t>(tilingData.mmTiling.stepN),
-                static_cast<int32_t>(tilingData.mmTiling.stepKa),
-                static_cast<int32_t>(tilingData.mmTiling.stepKb),
-                static_cast<int32_t>(tilingData.mmTiling.depthA1),
-                static_cast<int32_t>(tilingData.mmTiling.depthB1));
-    }
     tilingData.tileNum = blockDim;
 
     auto *rawTilingData = context->GetRawTilingData();

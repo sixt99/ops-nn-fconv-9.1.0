@@ -35,7 +35,6 @@ struct FconvTilingData {
     int64_t Dout;
     int64_t Hout;
     int64_t Wout;
-    AscendC::tiling::TCubeTiling mmTiling;
     // Target-platform capacities in bytes, populated by host tiling.
     uint64_t l1Bytes;
     uint64_t l0aBytes;
